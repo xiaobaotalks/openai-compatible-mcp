@@ -196,22 +196,36 @@ def install_package() -> dict:
 
 
 def test_connection(provider: str, api_key: str, base_url: str, model: str) -> dict:
-    """Try a single chat completion to verify config."""
+    """Try a single chat completion to verify config.
+
+    The key is passed through the environment, not through `python -c ...`,
+    because command lines are visible in the process list of other users.
+    """
     py = python_exe()
+    env = os.environ.copy()
+    env["OPENAI_COMPATIBLE_MCP_API_KEY"] = api_key
+    if base_url:
+        env["OPENAI_COMPATIBLE_MCP_BASE_URL"] = base_url
+    if model:
+        env["OPENAI_COMPATIBLE_MCP_DEFAULT_MODEL"] = model
+    # 在仓库里直接跑向导（未 pip install）时，让子进程也能 import 到本包
+    src_dir = Path(__file__).resolve().parent.parent
+    if src_dir.name == "src":
+        parts = [str(src_dir)]
+        if env.get("PYTHONPATH"):
+            parts.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(parts)
+
     snippet = f"""
-import json, os
-os.environ['OPENAI_COMPATIBLE_MCP_API_KEY'] = {api_key!r}
-os.environ['OPENAI_COMPATIBLE_MCP_BASE_URL'] = {base_url!r}
-os.environ['OPENAI_COMPATIBLE_MCP_DEFAULT_MODEL'] = {model!r}
 from openai_compatible_mcp.client import chat
 try:
-    r = chat([{{"role": "user", "content": "ping" if False else "ping (reply with one word: ok)"}}], model={model!r}, max_tokens=20)
+    r = chat([{{"role": "user", "content": "ping (reply with one word: ok)"}}], model={model!r}, max_tokens=20)
     print("OK")
     print(repr(r)[:300])
 except Exception as e:
     print("ERROR:", type(e).__name__, str(e)[:500])
 """
-    rc, out, err = run([py, "-c", snippet], timeout=60)
+    rc, out, err = run([py, "-c", snippet], timeout=60, env=env)
     return {"ok": rc == 0 and "OK" in out, "stdout": out, "stderr": err}
 
 
@@ -669,8 +683,8 @@ def _autostart_windows() -> dict:
     # would be a separate concern; for the wizard, we just open the page on logon).
     py = python_exe()
     ps_cmd = (
-        f"$a = New-ScheduledTaskAction -Execute '{py}' -Argument '{(WIZARD_DIR / 'server.py')}' "
-        f"-WorkingDirectory '{WIZARD_DIR}'; "
+        f"$a = New-ScheduledTaskAction -Execute '{py}' "
+        f"-Argument '-m openai_compatible_mcp --wizard' -WorkingDirectory '{Path.home()}'; "
         f"$t = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; "
         f"$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; "
         f"Register-ScheduledTask -TaskName '{task_name}' -Action $a -Trigger $t -Settings $s -Force"
@@ -697,9 +711,11 @@ def _autostart_macos() -> dict:
   <key>ProgramArguments</key>
   <array>
     <string>{py}</string>
-    <string>{(WIZARD_DIR / 'server.py')}</string>
+    <string>-m</string>
+    <string>openai_compatible_mcp</string>
+    <string>--wizard</string>
   </array>
-  <key>WorkingDirectory</key><string>{WIZARD_DIR}</string>
+  <key>WorkingDirectory</key><string>{Path.home()}</string>
   <key>RunAtLoad</key><true/>
 </dict></plist>
 """
@@ -721,7 +737,7 @@ def _autostart_linux() -> dict:
         f"""[Desktop Entry]
 Type=Application
 Name=OpenAI Compatible MCP Setup
-Exec={py} {(WIZARD_DIR / 'server.py')}
+Exec={py} -m openai_compatible_mcp --wizard
 Terminal=false
 X-GNOME-Autostart-enabled=true
 """,
