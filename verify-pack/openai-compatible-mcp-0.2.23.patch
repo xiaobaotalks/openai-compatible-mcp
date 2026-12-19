@@ -1,0 +1,2456 @@
+diff --git a/.github/workflows/pages.yml b/.github/workflows/pages.yml
+index c0e0c8b..185e101 100644
+--- a/.github/workflows/pages.yml
++++ b/.github/workflows/pages.yml
+@@ -5,6 +5,7 @@ on:
+     branches: [main]
+     paths:
+       - 'index.html'
++      - 'setup/**'
+       - 'contest/**'
+       - 'docs/**'
+       - 'README.md'
+diff --git a/.github/workflows/tests.yml b/.github/workflows/tests.yml
+new file mode 100644
+index 0000000..4f6e53c
+--- /dev/null
++++ b/.github/workflows/tests.yml
+@@ -0,0 +1,37 @@
++name: Tests
++
++on:
++  push:
++    branches: [main]
++  pull_request:
++
++permissions:
++  contents: read
++
++jobs:
++  pytest:
++    runs-on: ${{ matrix.os }}
++    strategy:
++      fail-fast: false
++      matrix:
++        include:
++          - os: ubuntu-latest
++            python-version: "3.9"
++          - os: ubuntu-latest
++            python-version: "3.13"
++          - os: windows-latest
++            python-version: "3.13"
++    steps:
++      - name: Checkout
++        uses: actions/checkout@v4
++
++      - name: Setup Python ${{ matrix.python-version }}
++        uses: actions/setup-python@v5
++        with:
++          python-version: ${{ matrix.python-version }}
++
++      - name: Install package + test deps
++        run: python -m pip install -e ".[dev]"
++
++      - name: Run unit tests
++        run: python -m pytest tests/test_unit.py -v
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index cde2843..ac407e2 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -3,6 +3,80 @@
+ All notable changes to `openai-compatible-mcp` are documented here. Versions
+ follow [Semantic Versioning](https://semver.org/).
+ 
++## [0.2.23] - 2026-12-19
++
++### Fixed (MCP stdio transport)
++- **Newline-delimited framing**: `server.py` spoke LSP-style
++  `Content-Length` framing, but the MCP spec requires one JSON-RPC message per
++  line on stdin/stdout. Spec-compliant clients (Claude Desktop, Cursor, Claude
++  Code, Codex) could not complete `initialize` against the old transport. The
++  server now writes one message per line and still *accepts* legacy
++  `Content-Length` frames on input for backwards compatibility.
++- **Notifications are never answered**: every notification other than
++  `notifications/initialized` (e.g. `notifications/cancelled`) used to get an
++  error response with `id: null`, which is invalid JSON-RPC. Notifications and
++  client→server responses are now silent.
++- **Protocol version negotiation**: `initialize` echoes the client's requested
++  version when supported (`2024-11-05` … `2025-11-25`) and otherwise falls back
++  to the newest supported version, instead of always returning `2024-11-05`.
++- **Server version** is read from the package (`__version__`) instead of a
++  stale hard-coded `0.2.0`.
++
++### Fixed (`--install-config` data loss)
++- `~/.claude.json` and `~/.claude/settings.json` are now **merged** instead of
++  overwritten wholesale. Previously `_write_claude_code_native_config` replaced
++  both files with a minimal dict, irreversibly dropping `permissions`, `hooks`,
++  `projects`, other `mcpServers` entries and any unrelated settings.
++- Files are backed up once per run to `*.bak-<timestamp>` before the first
++  rewrite, writes are atomic (temp file + `replace`), and unchanged files are
++  skipped.
++- Config files that exist but cannot be parsed are **skipped** with a warning
++  instead of being replaced by defaults.
++
++### Fixed (proxy)
++- **No `pip install` at import time**: `proxy_server` used to run
++  `pip install flask httpx` as an import side effect. It now raises a clear
++  `ImportError` with install instructions, and `--proxy` exits with status 1.
++  The dependencies are declared as the `[proxy]` extra in `pyproject.toml`.
++- **No duplicated `/v1`**: `base_url`s that already end in `/v1` (OpenAI, Groq,
++  OpenRouter, LM Studio, …) produced `/v1/v1/chat/completions`. Both the MCP
++  client and the proxy now build the URL with `chat_completions_url()`.
++- `map_model()` / `/v1/models` now read the live `_CFG_STATE`, so changing the
++  model map via the web UI actually takes effect (previously the stale
++  module-level `MODEL_MAP` / `DEFAULT_MODEL` were used).
++- `_persist_config()` merges into the existing `proxy.json` instead of dropping
++  hand-written keys such as `proxy_host`, `verbose` or `upstream_timeout`
++  (writes are atomic now).
++- Streaming upstream client is closed properly; removed a dead
++  `Accept: "application/json" if False else "*/*"` expression.
++
++### Fixed (wizard)
++- **Single source of truth**: `setup/server.py` was a full copy of
++  `wizard.py` and had already drifted (different `_merge_codex_config`
++  ordering, missing `proxy.json` write). It is now a thin launcher that
++  imports `openai_compatible_mcp.wizard`, so the two can no longer diverge.
++  A regression test keeps `setup/index.html` and
++  `src/openai_compatible_mcp/wizard_index.html` byte-identical.
++- **Auto-start entries** pointed at `WIZARD_DIR/server.py`, a file that does
++  not exist in the package. All three platforms now launch
++  `python -m openai_compatible_mcp --wizard`.
++- **API key no longer leaks into the process list**: the wizard's connection
++  test embedded the key in a `python -c "..."` command line; it is now passed
++  through the child process environment.
++
++### Docs
++- Documented the `[proxy]` extra, corrected the "zero dependency" claim (core
++  only), the dual-mode description and the outdated project-structure /
++  provider-name notes in `setup/README.md`.
++
++### Tests
++- `tests/test_unit.py`: new regression tests for newline framing, legacy
++  framing compatibility, protocol negotiation, notification silence, URL
++  building, `--install-config` merge/backup/skip behaviour, wizard asset sync
++  and the setup launcher.
++- `tests/smoke_test.py` now speaks newline-delimited JSON instead of copying
++  the server's (previously wrong) framing.
++
+ ## [0.2.22] - 2026-07-31
+ 
+ ### Added
+diff --git a/README.en.md b/README.en.md
+index 82629c8..bece0f8 100644
+--- a/README.en.md
++++ b/README.en.md
+@@ -8,7 +8,7 @@ OpenRouter, Together, Groq, local llama.cpp, and friends.
+ 
+ > **Default provider:** DeepSeek. Switch to any OpenAI-compatible endpoint with
+ > a single environment variable.
+-> **Version:** [v0.2.22](https://pypi.org/project/openai-compatible-mcp/0.2.22/)
++> **Version:** [v0.2.23](https://pypi.org/project/openai-compatible-mcp/0.2.23/)
+ > — see [CHANGELOG.md](CHANGELOG.md) for recent fixes.
+ > **Tip:** `openai-compatible-mcp` and `xbcode` are equivalent commands.
+ 
+@@ -163,7 +163,8 @@ PYTHONPATH=src python tests/smoke_test.py
+ 
+ ## Features
+ 
+-- Zero third-party dependencies (Python 3.9+ stdlib only)
++- Core has zero third-party dependencies (Python 3.9+ stdlib only); only the
++  proxy mode needs `flask` + `httpx` (`pip install "openai-compatible-mcp[proxy]"`)
+ - Works with **any** OpenAI-compatible chat API
+ - Built-in wizard: 1 browser tab → 1 click → all clients configured
+ - **Dual mode**: MCP stdio *and* direct HTTP `/v1/chat/completions`
+@@ -243,6 +244,9 @@ converts Responses API requests to DeepSeek's Chat Completions API and back.
+ ### Foreground
+ 
+ ```bash
++# Proxy mode needs extra deps (once)
++pip install "openai-compatible-mcp[proxy]"
++
+ # Standard foreground (blocks terminal)
+ openai-compatible-mcp --proxy
+ xbcode --proxy                    # shorthand
+@@ -285,7 +289,7 @@ Open `http://127.0.0.1:7878/` in browser to:
+ 
+ ---
+ 
+-## Recent fixes (v0.2.13 → v0.2.22)
++## Recent fixes (v0.2.13 → v0.2.23)
+ 
+ The wizard has gone through several bug fixes in the past week. If you have
+ an **older** version, upgrading and re-applying the wizard is the fastest way
+@@ -303,6 +307,7 @@ out of most "Codex says invalid TOML" or "wizard won't start" problems.
+ | 0.2.20  | Robust relative import (top-level script mode)                               |
+ | 0.2.21  | **Rename provider `openai_compatible_mcp` → `openai_compatible` (Codex reserved `openai` prefix) + stop writing `[mcp_servers.X]` by default + new `_strip_any_section` to clear any leftover blocks** |
+ | 0.2.22  | **`xbcode` CLI alias + background proxy mode (`--background` / `--status` / `--stop`) + proxy hot-reload fix (stale constants → `_CFG_STATE` accessors) + removed `globals()` mutations + graceful signal handling** |
++| 0.2.23  | **Newline-delimited stdio framing (MCP spec; Content-Length still accepted on input) + `--install-config` merges instead of overwriting `~/.claude.json` / `~/.claude/settings.json` (with `.bak` backups) + no `pip install` at import time (`[proxy]` extra) + `base_url` ending in `/v1` no longer yields `/v1/v1/chat/completions` + notifications are never answered + protocol version negotiation + `setup/server.py` is now a thin launcher + wizard no longer leaks the API key into the process list** |
+ 
+ See [CHANGELOG.md](CHANGELOG.md) for the full history.
+ 
+diff --git a/README.md b/README.md
+index 01fdf7b..2ec5871 100644
+--- a/README.md
++++ b/README.md
+@@ -4,7 +4,7 @@
+ 
+ **一个 [MCP](https://modelcontextprotocol.io) 服务器,桥接到任何 OpenAI 兼容的 Chat API**
+ 
+-[![Version](https://img.shields.io/badge/version-0.2.22-blue?style=for-the-badge)](https://pypi.org/project/openai-compatible-mcp/)
++[![Version](https://img.shields.io/badge/version-0.2.23-blue?style=for-the-badge)](https://pypi.org/project/openai-compatible-mcp/)
+ [![Python](https://img.shields.io/badge/python-3.9%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://pypi.org/project/openai-compatible-mcp/)
+ [![License](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)](LICENSE)
+ [![PyPI](https://img.shields.io/badge/pypi-install-orange?style=for-the-badge&logo=pypi&logoColor=white)](https://pypi.org/project/openai-compatible-mcp/)
+@@ -22,11 +22,11 @@
+ 
+ | 特性 | 说明 |
+ |:---:|:---|
+-| 🪶 **零依赖** | 仅用 Python 3.9+ 标准库,无需 `pip install` 第三方包 |
++| 🪶 **核心零依赖** | MCP stdio 服务器仅用 Python 3.9+ 标准库；仅代理模式（`--proxy`）需 `flask` + `httpx`（`pip install "openai-compatible-mcp[proxy]"`） |
+ | 🔌 **万能兼容** | DeepSeek · OpenAI · Azure · OpenRouter · Together · Groq · llama.cpp |
+ | 🎯 **模型别名** | `deepseek-v4-flash` → `deepseek-v4-flash` 等智能映射 |
+ | 🧠 **推理提取** | 自动提取 `<think>...</think>` 中的 reasoning 内容 |
+-| 🔄 **双模式** | MCP stdio + 直接 HTTP `/v1/chat/completions` |
++| 🔄 **双模式** | MCP stdio 服务 + Responses→Chat Completions 翻译代理 |
+ | 🌐 **Web UI** | 浏览器可视化配置,热更新无需重启 |
+ | 🖥️ **后台代理** | `--background` 后台运行,`--status`/`--stop` 管理 |
+ | 📦 **极简代码** | ~400 行核心代码 |
+@@ -166,6 +166,9 @@ export OPENAI_COMPATIBLE_MCP_DEFAULT_MODEL="my-model"
+ ### 前台运行
+ 
+ ```bash
++# 代理模式需要额外依赖（只需装一次）
++pip install "openai-compatible-mcp[proxy]"
++
+ xbcode --proxy
+ xbcode --proxy --api-key sk-你的key
+ ```
+@@ -216,14 +219,18 @@ PYTHONPATH=src python tests/smoke_test.py
+ ```
+ openai-compatible-mcp/
+ ├── src/openai_compatible_mcp/
+-│   ├── __main__.py        # CLI 入口
+-│   ├── __init__.py        # MCP server + JSON-RPC
+-│   ├── client.py          # API 调用封装
++│   ├── __main__.py        # CLI 入口（--wizard / --install-config / --proxy / --check）
++│   ├── server.py          # MCP stdio 服务器 + JSON-RPC（逐行 JSON 分帧）
++│   ├── client.py          # OpenAI 兼容 API 调用封装
++│   ├── wizard.py          # 配置向导（唯一实现）
++│   ├── wizard_index.html  # 向导页面（打包用副本）
+ │   └── proxy_server.py    # Responses ↔ Chat 翻译代理
++├── setup/                 # 一键安装脚本 + 静态预览页
++│   ├── server.py          # 启动器：调用 wizard.py，不再复制逻辑
++│   └── index.html         # 与 wizard_index.html 保持同步
+ ├── tests/
+ │   ├── test_unit.py       # 单元测试
+-│   └── smoke_test.py      # 冒烟测试
+-├── setup/                 # 一键安装向导
++│   └── smoke_test.py      # 冒烟测试（需真 Key）
+ └── pyproject.toml
+ ```
+ 
+@@ -233,12 +240,13 @@ openai-compatible-mcp/
+ 
+ 查看 [CHANGELOG.md](CHANGELOG.md) 了解完整变更历史。
+ 
+-**v0.2.22 亮点:**
+-- 🆕 `xbcode` 命令别名
+-- 🆕 代理后台模式 (`--background` / `--status` / `--stop`)
+-- 🐛 代理配置热更新修复
+-- 🐛 移除 `globals()` 污染
+-- ⚡ 优雅退出与信号处理
++**v0.2.23 亮点:**
++- 🐛 **MCP stdio 分帧改为规范要求的逐行 JSON**（旧版 Content-Length 分帧导致客户端连不上），仍兼容旧分帧
++- 🐛 `--install-config` 不再整份覆盖 `~/.claude.json` / `~/.claude/settings.json`：改为合并原有字段 + 自动备份
++- 🐛 代理模式不再在 import 时自动 `pip install`：缺依赖时给出明确安装提示，并新增 `[proxy]` extra
++- 🐛 `base_url` 已带 `/v1` 时不再拼出 `/v1/v1/chat/completions`
++- 🐛 通知类 JSON-RPC 消息不再被回错误；支持协议版本协商
++- ♻️ `setup/server.py` 改为启动器，向导逻辑只保留一份
+ 
+ ---
+ 
+diff --git a/README.zh-CN.md b/README.zh-CN.md
+index 4da2dc8..e574f0d 100644
+--- a/README.zh-CN.md
++++ b/README.zh-CN.md
+@@ -10,7 +10,7 @@ OpenRouter、Together、Groq、本地 llama.cpp 等。
+ 
+ ## 功能
+ 
+-- **零三方依赖**(Python 3.9+ 标准库)
++- **核心零三方依赖**(Python 3.9+ 标准库);仅代理模式需 `flask` + `httpx`
+ - 支持**任何** OpenAI 兼容 chat API
+ - 友好的模型别名(`deepseek-v4-flash` → `deepseek-v4-flash`,`r1` → `deepseek-reasoner` 等)
+ - 可选的 reasoning 内容提取(DeepSeek-R1 风格)
+@@ -218,6 +218,9 @@ DeepSeek 的 Chat Completions API,再翻译回 Responses 格式。
+ ### 前台运行
+ 
+ ```bash
++# 代理模式需要额外依赖(只需装一次)
++pip install "openai-compatible-mcp[proxy]"
++
+ # 普通前台运行(阻塞终端)
+ openai-compatible-mcp --proxy
+ xbcode --proxy                    # 简写
+diff --git a/pyproject.toml b/pyproject.toml
+index 47fe3e7..651e9b7 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
+ 
+ [project]
+ name = "openai-compatible-mcp"
+-version = "0.2.22"
++version = "0.2.23"
+ description = "MCP server that bridges to any OpenAI-compatible chat API (DeepSeek, OpenAI, Azure, local llama.cpp, etc.)."
+ readme = "README.md"
+ license = "MIT"
+@@ -24,6 +24,11 @@ classifiers = [
+ dependencies = []
+ 
+ [project.optional-dependencies]
++# 代理模式（--proxy）需要 Flask + httpx；MCP stdio 服务本身零依赖。
++proxy = [
++    "flask>=2.0",
++    "httpx>=0.24",
++]
+ dev = [
+     "pytest>=7",
+ ]
+diff --git a/setup/README.md b/setup/README.md
+index e2d613e..12aee7d 100644
+--- a/setup/README.md
++++ b/setup/README.md
+@@ -130,9 +130,10 @@ winget install astral-sh.uv
+ ### Codex 配置项
+ 
+ Codex CLI 走 OpenAI Responses API,而 DeepSeek/大多数 provider 只暴露
+-Chat Completions API。向导会写一个 `model_providers.openai_compatible_mcp`
+-块到 `~/.codex/config.toml`,但你仍然需要先跑一下 `proxy/server.py`(我们
+-项目的最初版本)做协议转换,或者直接用 `chat` 工具调用。详见主 README。
++Chat Completions API。向导会写一个 `model_providers.openai_compatible`
++块到 `~/.codex/config.toml`,指向本机的翻译代理
++(`openai-compatible-mcp --proxy`,默认 `127.0.0.1:7878`),由它完成协议转换。
++代理模式需要额外依赖:`pip install "openai-compatible-mcp[proxy]"`。详见主 README。
+ 
+ ### 修改后想重新配置
+ 
+@@ -154,4 +155,7 @@ python server.py
+ # 浏览器打开 http://127.0.0.1:8989
+ ```
+ 
+-修改 `index.html` 后刷新浏览器即可。修改 `server.py` 后需要 Ctrl+C 重启。
++`setup/server.py` 只是一个启动器,向导逻辑只有一份:
++`src/openai_compatible_mcp/wizard.py`。修改后在仓库根目录重启即可。
++修改 `setup/index.html` 时记得同步
++`src/openai_compatible_mcp/wizard_index.html`(测试会检查两者一致)。
+diff --git a/setup/server.py b/setup/server.py
+index fd00428..e8bf8e2 100644
+--- a/setup/server.py
++++ b/setup/server.py
+@@ -1,1038 +1,41 @@
+-"""
+-openai-compatible-mcp setup wizard - local server.
+-
+-Run via install.bat / install.sh, or directly:
+-    python -m openai_compatible_mcp_setup
+-    python server.py
++"""openai-compatible-mcp setup wizard (repo entry point).
+ 
+-Starts a tiny HTTP server on http://127.0.0.1:8989 that serves index.html
+-and provides a JSON API for the wizard. Opens the browser automatically.
++The wizard implementation lives in exactly one place:
++`src/openai_compatible_mcp/wizard.py`. This file used to be a full copy of it
++and silently drifted out of sync (different config-merge logic, missing
++proxy.json write), so it is now only a thin launcher.
+ 
+-Pure stdlib so it runs on any Python 3.9+ without installing anything.
++Usage (unchanged):
++    python setup/server.py            # from a repo checkout
++    python -m openai_compatible_mcp --wizard   # installed package
+ """
+ from __future__ import annotations
+ 
+-__version__ = "0.2.21"  # 与 src/openai_compatible_mcp/__init__.py 同步;改完别忘了两边都改
+-
+-import http.server
+-import json
+-import os
+-import platform
+-import re
+-import shutil
+-import socketserver
+-import subprocess
+ import sys
+-import threading
+-import time
+-import urllib.parse
+-import urllib.request
+-import webbrowser
+ from pathlib import Path
+ 
+-# --------------------------------------------------------------------------- #
+-# Configuration
+-# --------------------------------------------------------------------------- #
+-
+-HOST = "127.0.0.1"
+-PORT = 8989
+-PACKAGE_NAME = "openai-compatible-mcp"
+-PYPI_URL = f"https://pypi.org/pypi/{PACKAGE_NAME}/json"
+-WIZARD_DIR = Path(__file__).resolve().parent
+-INDEX_HTML = WIZARD_DIR / "index.html"
+-
+-# Defaults
+-PROVIDERS = {
+-    "deepseek": {
+-        "name": "DeepSeek",
+-        "default_base_url": "https://api.deepseek.com",
+-        "default_model": "deepseek-v4-pro",
+-        "env_key": "DEEPSEEK_API_KEY",
+-        "key_prefix": "sk-",
+-        "key_help": "Get one at https://platform.deepseek.com/api_keys",
+-    },
+-    "openai": {
+-        "name": "OpenAI",
+-        "default_base_url": "https://api.openai.com",
+-        "default_model": "gpt-4o-mini",
+-        "env_key": "OPENAI_API_KEY",
+-        "key_prefix": "sk-",
+-        "key_help": "Get one at https://platform.openai.com/api-keys",
+-    },
+-    "azure": {
+-        "name": "Azure OpenAI",
+-        "default_base_url": "",  # user must provide
+-        "default_model": "gpt-4o",
+-        "env_key": "OPENAI_COMPATIBLE_MCP_API_KEY",
+-        "key_prefix": "",
+-        "key_help": "Paste your Azure endpoint in 'Base URL' (e.g. https://YOUR-RESOURCE.openai.azure.com/openai/deployments/YOUR-DEPLOYMENT)",
+-    },
+-    "openrouter": {
+-        "name": "OpenRouter",
+-        "default_base_url": "https://openrouter.ai/api",
+-        "default_model": "openai/gpt-4o-mini",
+-        "env_key": "OPENAI_COMPATIBLE_MCP_API_KEY",
+-        "key_prefix": "sk-or-",
+-        "key_help": "Get one at https://openrouter.ai/keys",
+-    },
+-    "groq": {
+-        "name": "Groq",
+-        "default_base_url": "https://api.groq.com/openai",
+-        "default_model": "llama-3.1-8b-instant",
+-        "env_key": "OPENAI_COMPATIBLE_MCP_API_KEY",
+-        "key_prefix": "gsk_",
+-        "key_help": "Get one at https://console.groq.com/keys",
+-    },
+-    "custom": {
+-        "name": "Custom OpenAI-compatible endpoint",
+-        "default_base_url": "",
+-        "default_model": "",
+-        "env_key": "OPENAI_COMPATIBLE_MCP_API_KEY",
+-        "key_prefix": "",
+-        "key_help": "Any service that exposes /v1/chat/completions",
+-    },
+-}
+-
+-
+-# --------------------------------------------------------------------------- #
+-# Helpers
+-# --------------------------------------------------------------------------- #
+-
+-
+-def info(msg: str) -> None:
+-    """Print to stderr (visible if running in foreground)."""
+-    print(f"[wizard] {msg}", file=sys.stderr, flush=True)
+-
+-
+-def run(cmd: list[str], timeout: int = 60, **kw) -> tuple[int, str, str]:
+-    """Run a subprocess, return (returncode, stdout, stderr)."""
+-    try:
+-        proc = subprocess.run(
+-            cmd, capture_output=True, text=True, timeout=timeout, **kw
+-        )
+-        return proc.returncode, proc.stdout, proc.stderr
+-    except subprocess.TimeoutExpired:
+-        return 124, "", f"timeout after {timeout}s"
+-    except FileNotFoundError as e:
+-        return 127, "", str(e)
+-    except Exception as e:  # noqa: BLE001
+-        return 1, "", str(e)
+-
+-
+-def python_exe() -> str:
+-    """Best Python to use: prefer the one running this script."""
+-    return sys.executable
+-
+-
+-def detect_env() -> dict:
+-    """Gather environment info for the wizard."""
+-    py = python_exe()
+-    py_version = platform.python_version()
+-    pip_version = "?"
+-    pkg_version = None
+-    pkg_path = None
+-
+-    # pip version
+-    rc, out, _ = run([py, "-m", "pip", "--version"], timeout=10)
+-    if rc == 0:
+-        # "pip 25.0.1 from C:\... (python 3.12)"
+-        parts = out.split()
+-        if len(parts) >= 2:
+-            pip_version = parts[1]
+-
+-    # package version
+-    rc, out, _ = run([py, "-c", f"import importlib.metadata as m; print(m.version('{PACKAGE_NAME}'))"], timeout=10)
+-    if rc == 0:
+-        pkg_version = out.strip()
+-
+-    # find package path (for showing user where it lives)
+-    rc, out, _ = run(
+-        [py, "-c", f"import {PACKAGE_NAME.replace('-', '_')}; print({PACKAGE_NAME.replace('-', '_')}.__file__)"],
+-        timeout=10,
+-    )
+-    if rc == 0:
+-        pkg_path = out.strip()
+-
+-    return {
+-        "platform": platform.system(),
+-        "platform_release": platform.release(),
+-        "python": py,
+-        "python_version": py_version,
+-        "pip_version": pip_version,
+-        "package_installed": pkg_version is not None,
+-        "package_version": pkg_version,
+-        "package_path": pkg_path,
+-    }
+-
+-
+-def install_package() -> dict:
+-    """Run pip install."""
+-    py = python_exe()
+-    info(f"installing {PACKAGE_NAME} ...")
+-    rc, out, err = run(
+-        [py, "-m", "pip", "install", "--upgrade", PACKAGE_NAME],
+-        timeout=180,
+-    )
+-    if rc != 0:
+-        return {"ok": False, "stdout": out, "stderr": err}
+-    return {"ok": True, "stdout": out, "stderr": err}
+-
++_SRC = Path(__file__).resolve().parent.parent / "src"
++if _SRC.is_dir() and str(_SRC) not in sys.path:
++    sys.path.insert(0, str(_SRC))
+ 
+-def test_connection(provider: str, api_key: str, base_url: str, model: str) -> dict:
+-    """Try a single chat completion to verify config."""
+-    py = python_exe()
+-    snippet = f"""
+-import json, os
+-os.environ['OPENAI_COMPATIBLE_MCP_API_KEY'] = {api_key!r}
+-os.environ['OPENAI_COMPATIBLE_MCP_BASE_URL'] = {base_url!r}
+-os.environ['OPENAI_COMPATIBLE_MCP_DEFAULT_MODEL'] = {model!r}
+-from openai_compatible_mcp.client import chat
+ try:
+-    r = chat([{{"role": "user", "content": "ping" if False else "ping (reply with one word: ok)"}}], model={model!r}, max_tokens=20)
+-    print("OK")
+-    print(repr(r)[:300])
+-except Exception as e:
+-    print("ERROR:", type(e).__name__, str(e)[:500])
+-"""
+-    rc, out, err = run([py, "-c", snippet], timeout=60)
+-    return {"ok": rc == 0 and "OK" in out, "stdout": out, "stderr": err}
+-
+-
+-# --------------------------------------------------------------------------- #
+-# Config file writers
+-# --------------------------------------------------------------------------- #
+-
+-
+-def _claude_desktop_config_path() -> Path:
+-    sysname = platform.system()
+-    if sysname == "Windows":
+-        appdata = os.environ.get("APPDATA")
+-        if appdata:
+-            return Path(appdata) / "Claude" / "claude_desktop_config.json"
+-    if sysname == "Darwin":
+-        return Path.home() / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
+-    # Linux
+-    xdg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+-    return Path(xdg) / "Claude" / "claude_desktop_config.json"
+-
+-
+-def _cursor_config_path() -> Path:
+-    return Path.home() / ".cursor" / "mcp.json"
+-
+-
+-def _claude_code_mcp_path() -> Path:
+-    """Claude Code reads mcpServers + onboarding state from ~/.claude.json."""
+-    return Path.home() / ".claude.json"
+-
+-
+-def _claude_code_env_path() -> Path:
+-    """Claude Code reads env vars (ANTHROPIC_BASE_URL etc.) from ~/.claude/settings.json."""
+-    return Path.home() / ".claude" / "settings.json"
+-
+-
+-def _codex_config_path() -> Path:
+-    """Codex 0.140+ 读的是 ~/.codex/config.toml(跨平台),不再用 %APPDATA%\\codex\\。
+-
+-    历史版本曾写 %APPDATA%\\codex\\config.toml,但 Codex 0.30+ 已经改用用户目录。
+-    """
+-    return Path.home() / ".codex" / "config.toml"
+-
+-
+-def _strip_toml_section(text: str, header: str) -> str:
+-    """从 TOML 文本中移除 [header] 段(到下一个 [section] 或 EOF),
+-    同时移除所有 [header.*] 子段(嵌套 table 也清),避免 v0.2.13 的
+-    duplicate-key bug:旧版只剥到下一行 [,留下 [mcp_servers.X.env] 孤儿段,
+-    重新写时变成 [mcp_servers.X.env] x 2。
+-    """
+-    out: list[str] = []
+-    stripping = False
+-    bare = header.strip("[]")  # e.g. "mcp_servers.openai_compatible_mcp"
+-    sub_prefix = f"[{bare}."
+-    for line in text.splitlines():
+-        s = line.strip()
+-        is_header = s.startswith("[") and not s.startswith("[[") and s.endswith("]")
+-        if is_header:
+-            if s == header:
+-                stripping = True
+-                continue
+-            if stripping:
+-                # 当前还在剥除模式,刚遇到新 header
+-                # 如果是 [X.xxx] 子段,继续剥;否则停止剥
+-                if s.startswith(sub_prefix):
+-                    continue
+-                stripping = False
+-                # 落到下面正常输出
+-        if not stripping:
+-            out.append(line)
+-    return "\n".join(out)
+-
+-
+-def _strip_any_section(text: str, header_regex: str) -> str:
+-    """v0.2.21 新增:按正则匹配段头,剥掉该段 + 所有子段(header.X.*)。
+-    用于:不管用户之前用的是什么 provider 名, 全部剥干净。
+-    """
+-    pat = re.compile(header_regex)
+-    out: list[str] = []
+-    stripping = False
+-    current_strip_prefix = None
+-    for line in text.splitlines():
+-        s = line.strip()
+-        is_header = s.startswith("[") and not s.startswith("[[") and s.endswith("]")
+-        if is_header:
+-            if stripping:
+-                if current_strip_prefix and s.startswith(current_strip_prefix + "."):
+-                    continue
+-                stripping = False
+-                current_strip_prefix = None
+-            if pat.match(s):
+-                stripping = True
+-                bare_match = re.match(r"\[([^\]]+)\]", s)
+-                if bare_match:
+-                    current_strip_prefix = bare_match.group(1)
+-                continue
+-        if not stripping:
+-            out.append(line)
+-    return "\n".join(out)
+-
+-
+-def _merge_codex_config(
+-    existing: str,
+-    model: str,
+-    provider_key: str,
+-    provider_block: str,
+-    mcp_block: str,
+-) -> str:
+-    """把我们的 model / model_provider / [model_providers.X] / [mcp_servers.X] 合并进
+-    用户已有的 ~/.codex/config.toml,保留 [windows] / [projects.*] / [notice.*] 等其它段。
+-    v0.2.17 起:入口剥 BOM(双重保险),顶头加 written-by 标记。
+-    """
+-    import re
+-
+-    text = existing
+-    # 1) 入口剥 BOM(双重保险):无论 read 那层有没有剥都干净
+-    for _ in range(3):
+-        if text and text[0] in "\ufeff\ufffe":
+-            text = text[1:]
+-        else:
+-            break
+-
+-    # 2) 顶头加 written-by 标记(覆盖原行)
+-    text = re.sub(r"(?m)^# written by openai-compatible-mcp.*$\n?", "", text)
+-    text = text.lstrip("\n\r ")
+-    text = f"# written by openai-compatible-mcp v{__version__} (utf-8, no BOM)\n" + text
+-
+-    # 3) 顶栏 model = "..."(v0.2.21:剥掉所有再插 1 个, 修复 v0.2.20 重复 model 行的 bug)
+-    text = re.sub(r'^[ \t]*model[ \t]*=.*\n?', '', text, flags=re.MULTILINE)
+-    text = re.sub(
+-        r'^(# written by openai-compatible-mcp v[^\n]*\n)',
+-        r'\1model = "' + model + '"\n',
+-        text,
+-        count=1,
+-    )
+-
+-    # 4) 顶栏 model_provider = "..."(同理剥干净再插 1 个)
+-    text = re.sub(r'^[ \t]*model_provider[ \t]*=.*\n?', '', text, flags=re.MULTILINE)
+-    text = re.sub(
+-        r'^(model = "[^"]*"\n)',
+-        r'\1model_provider = "' + provider_key + '"\n',
+-        text,
+-        count=1,
+-        flags=re.MULTILINE,
+-    )
+-
+-    # 3) 删掉任何旧的同 key 段(避免重复块)
+-    # v0.2.21:先剥掉任何旧的 [model_providers.X] / [mcp_servers.X] 段(不管 X 是什么),
+-    #   万一用户之前用过 openai_compatible_mcp 这种名字(codex 0.140+ 报 built-in 冲突)
+-    text = _strip_any_section(text, r"\[model_providers\.[^\]]+\]")
+-    text = _strip_any_section(text, r"\[mcp_servers\.[^\]]+\]")
+-    # 再剥掉当前 provider_key 的(双重保险)
+-    text = _strip_toml_section(text, f"[model_providers.{provider_key}]")
+-    text = _strip_toml_section(text, f"[mcp_servers.{provider_key}]")
+-
+-    # v0.2.18 最后防线:剥掉任何非 ASCII 不可见字符
+-    text = _strip_invisible_chars(text)
+-
+-    # 4) 追加我们的两个段
+-    if text and not text.endswith("\n"):
+-        text += "\n"
+-    text += "\n" + provider_block.rstrip() + "\n\n" + mcp_block.rstrip() + "\n"
+-    return text
+-
+-
+-def _atomic_write_json(path: Path, data: dict) -> None:
+-    path.parent.mkdir(parents=True, exist_ok=True)
+-    tmp = path.with_suffix(path.suffix + ".tmp")
+-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+-    tmp.replace(path)
+-
+-
+-def _atomic_write_text(path: Path, text: str) -> None:
+-    """原子写:写临时文件再 replace。强制 utf-8 无 BOM(TOML 不接受 BOM,
+-    PowerShell `Set-Content -Encoding UTF8` 会偷偷写 BOM,这里保证输出干净)。"""
+-    path.parent.mkdir(parents=True, exist_ok=True)
+-    tmp = path.with_suffix(path.suffix + ".tmp")
+-    # 剥掉任何前导 \ufeff(TOML 顶头 BOM 报错 v0.2.16 修的就是这个)
+-    if text.startswith("\ufeff"):
+-        text = text[1:]
+-    # v0.2.18:再过一道全文件不可见字符过滤
+-    text = _strip_invisible_chars(text)
+-    tmp.write_text(text, encoding="utf-8")
+-    tmp.replace(path)
+-
+-
+-# v0.2.18 引入:剥掉所有 Unicode 不可见字符(保留换行/制表符/可打印 ASCII/中文)
+-_INVISIBLE_RE = re.compile(
+-    "["
+-    "\u0000-\u0008"        # C0 控制字符(除了 \t \n)
+-    "\u000B"               # vertical tab
+-    "\u000C"               # form feed
+-    "\u000E-\u001F"        # 剩余 C0
+-    "\u007F"               # DEL
+-    "\u0080-\u009F"        # C1 控制字符
+-    "\u00AD"               # soft hyphen
+-    "\u200B-\u200F"        # ZWSP/ZWNJ/ZWJ/LRM/RLM
+-    "\u2028-\u202F"        # LSEP/PSEP/NNBJ/HSEM/HYPH/PM/EM
+-    "\u205F-\u206F"        # 数学/格式不可见
+-    "\uFEFF"               # ZWNBSP (BOM 当字符用)
+-    "\uFFF0-\uFFFF"        # specials
+-    "\U000E0001-\U000E007F"  # tags
+-    "]"
+-)
+-
+-def _strip_invisible_chars(text: str) -> str:
+-    """剥掉所有 Unicode 不可见/控制字符,保留换行/制表符/可打印 ASCII/中文。
+-    用户云电脑 v0.2.17 报 invalid unquoted key,byte 层无 EF BB BF BOM,
+-    说明有别的不可见字符在污染文件 — 一律剥掉。
+-    """
+-    cleaned = _INVISIBLE_RE.sub("", text)
+-    return cleaned
+-
+-
+-def _merge_mcp_servers(existing: dict, server_name: str, server_cfg: dict) -> dict:
+-    """Merge a new MCP server into an existing config without clobbering others."""
+-    data = dict(existing) if existing else {}
+-    servers = dict(data.get("mcpServers", {}))
+-    servers[server_name] = server_cfg
+-    data["mcpServers"] = servers
+-    return data
+-
+-
+-def configure_clients(
+-    *,
+-    provider: str,
+-    api_key: str,
+-    base_url: str,
+-    model: str,
+-    clients: list[str],
+-    method: str = "uvx",  # "uvx" | "pipx" | "module" | "python"
+-    codex_base_url: str = "",  # 单独给 Codex 用（本地代理 127.0.0.1:7878）
+-) -> dict:
+-    """Write config files for the requested MCP clients.
+-
+-    method controls how the MCP server is launched:
+-      - uvx:    uvx openai-compatible-mcp      (requires `uv`)
+-      - pipx:   pipx run openai-compatible-mcp  (requires `pipx`)
+-      - module: python -m openai_compatible_mcp (no extra tool)
+-      - python: /abs/path/to/python -m openai_compatible_mcp
+-    """
+-    prov = PROVIDERS.get(provider, PROVIDERS["custom"])
+-    env_key = prov["env_key"]
+-
+-    # Build the server config
+-    env = {env_key: api_key}
+-    if base_url:
+-        env["OPENAI_COMPATIBLE_MCP_BASE_URL"] = base_url
+-    if model:
+-        env["OPENAI_COMPATIBLE_MCP_DEFAULT_MODEL"] = model
+-
+-    if method == "uvx":
+-        command, args = "uvx", ["openai-compatible-mcp"]
+-    elif method == "pipx":
+-        command, args = "pipx", ["run", "openai-compatible-mcp"]
+-    elif method == "python":
+-        command, args = python_exe(), ["-m", "openai_compatible_mcp"]
+-    else:  # module
+-        command, args = "python", ["-m", "openai_compatible_mcp"]
+-
+-    server_cfg = {"command": command, "args": args, "env": env}
+-    written: list[str] = []
+-
+-    if "claude_desktop" in clients:
+-        p = _claude_desktop_config_path()
+-        existing = {}
+-        if p.exists():
+-            try:
+-                existing = json.loads(p.read_text(encoding="utf-8"))
+-            except Exception:  # noqa: BLE001
+-                existing = {}
+-        merged = _merge_mcp_servers(existing, "openai-compatible", server_cfg)
+-        _atomic_write_json(p, merged)
+-        written.append(str(p))
+-
+-    if "cursor" in clients:
+-        p = _cursor_config_path()
+-        existing = {}
+-        if p.exists():
+-            try:
+-                existing = json.loads(p.read_text(encoding="utf-8"))
+-            except Exception:  # noqa: BLE001
+-                existing = {}
+-        merged = _merge_mcp_servers(existing, "openai-compatible", server_cfg)
+-        _atomic_write_json(p, merged)
+-        written.append(str(p))
+-
+-    if "claude_code" in clients:
+-        # 1) ~/.claude.json -> mcpServers + 跳过登录引导
+-        mcp_path = _claude_code_mcp_path()
+-        existing = {}
+-        if mcp_path.exists():
+-            try:
+-                existing = json.loads(mcp_path.read_text(encoding="utf-8"))
+-            except Exception:  # noqa: BLE001
+-                existing = {}
+-        merged_mcp = _merge_mcp_servers(existing, "openai-compatible", server_cfg)
+-        merged_mcp["hasCompletedOnboarding"] = True
+-        merged_mcp["numStartups"] = 99
+-        _atomic_write_json(mcp_path, merged_mcp)
+-        written.append(str(mcp_path))
+-
+-        # 2) ~/.claude/settings.json -> env 字段（ANTHROPIC_BASE_URL / AUTH_TOKEN / 模型别名等）
+-        env_path = _claude_code_env_path()
+-        existing_env = {}
+-        if env_path.exists():
+-            try:
+-                existing_env = json.loads(env_path.read_text(encoding="utf-8"))
+-            except Exception:  # noqa: BLE001
+-                existing_env = {}
+-        env_cfg = dict(existing_env or {})
+-        env_block = dict(env_cfg.get("env", {}) or {})
+-        env_block.update({
+-            "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+-            "ANTHROPIC_AUTH_TOKEN": api_key,
+-            "ANTHROPIC_API_KEY": "",
+-            "ANTHROPIC_MODEL": model or "deepseek-v4-pro",
+-            "ANTHROPIC_DEFAULT_OPUS_MODEL": model or "deepseek-v4-pro",
+-            "ANTHROPIC_DEFAULT_SONNET_MODEL": model or "deepseek-v4-pro",
+-            "ANTHROPIC_DEFAULT_HAIKU_MODEL": model or "deepseek-v4-pro",
+-            "ANTHROPIC_SMALL_FAST_MODEL": model or "deepseek-v4-pro",
+-            "CLAUDE_CODE_EFFORT_LEVEL": "max",
+-        })
+-        env_cfg["env"] = env_block
+-        env_cfg["model"] = model or "deepseek-v4-pro"
+-        env_cfg["skipIntroduction"] = True
+-        env_cfg["skipWelcome"] = True
+-        # 把 mcpServers 也写一份到 settings.json（部分版本会优先读这里）
+-        mcp_in_env = _merge_mcp_servers(
+-            {"mcpServers": env_cfg.get("mcpServers", {}) or {}},
+-            "openai-compatible",
+-            server_cfg,
+-        )
+-        env_cfg["mcpServers"] = mcp_in_env["mcpServers"]
+-        _atomic_write_json(env_path, env_cfg)
+-        written.append(str(env_path))
+-
+-    if "codex" in clients:
+-        p = _codex_config_path()
+-        existing_text = ""
+-        if p.exists():
+-            # 用 utf-8-sig 读,自动剥掉任何前导 BOM(v0.2.16 修的就是这个)
+-            existing_text = p.read_text(encoding="utf-8-sig")
+-        # Codex 默认走本地代理 127.0.0.1:7878(走 D:\AItext\codex\proxy\ 下的 Flask 代理
+-        # 把 Codex 格式翻译成 DeepSeek 格式);若用户没填,fallback 到主 base_url。
+-        codex_url = (codex_base_url or "http://127.0.0.1:7878").rstrip("/")
+-        provider_block, mcp_block = _build_codex_blocks(codex_url, model, env_key, api_key)
+-        merged = _merge_codex_config(
+-            existing_text,
+-            model=model,
+-            provider_key="openai_compatible",  # v0.2.21:避开 codex 内置 'openai' 保留名
+-            provider_block=provider_block,
+-            mcp_block=mcp_block,
+-        )
+-        _atomic_write_text(p, merged)
+-        written.append(str(p))
+-
+-    return {"ok": True, "files_written": written, "server_cfg": server_cfg}
+-
+-
+-def _build_codex_toml(base_url: str, model: str, env_key: str, api_key: str) -> str:
+-    """兼容旧调用:直接返回完整片段(不推荐,会被 _build_codex_blocks + merge 替代)。"""
+-    provider, mcp = _build_codex_blocks(base_url, model, env_key, api_key)
+-    return f'model = "{model}"\nmodel_provider = "openai_compatible"\n\n{provider}\n\n{mcp}\n'
+-
+-
+-def _build_codex_blocks(base_url: str, model: str, env_key: str, api_key: str) -> tuple[str, str]:
+-    """返回 (provider_block, mcp_block) 两个独立 TOML 段。
+-
+-    v0.2.21 重构(从用户云电脑反馈):
+-    - provider_key: openai_compatible_mcp -> openai_compatible(避开 codex 内置 'openai' 冲突)
+-    - 不再写 [mcp_servers.X] 段:openai-compatible-mcp 已经独立跑在 7878,codex 启动子进程会超时
+-    - 用 api_key 直接嵌入(不是 experimental_bearer_token)
+-    """
+-    base = base_url.rstrip("/") or "https://api.deepseek.com"
+-    if not base.endswith("/v1"):
+-        base = base + "/v1"
+-    provider_key = "openai_compatible"
+-    safe_key = api_key.replace("\\", "\\\\").replace('"', '\\"')
+-    provider_block = (
+-        f"[model_providers.{provider_key}]\n"
+-        f'name = "OpenAI Compatible"\n'
+-        f'base_url = "{base}"\n'
+-        f'api_key = "{safe_key}"\n'
+-    )
+-    mcp_block = ""  # v0.2.21:不写 [mcp_servers.X] 段
+-    return provider_block, mcp_block
+-
+-
+-# --------------------------------------------------------------------------- #
+-# Auto-start (Windows Task Scheduler / macOS LaunchAgent / Linux .desktop)
+-# --------------------------------------------------------------------------- #
+-
+-
+-def install_autostart() -> dict:
+-    """Best-effort auto-start: spawn a long-running process per user logon.
+-
+-    Windows: schtasks (no admin needed if we use /ru current user)
+-    macOS:   LaunchAgent plist
+-    Linux:   XDG autostart .desktop
+-    """
+-    sysname = platform.system()
+-    if sysname == "Windows":
+-        return _autostart_windows()
+-    if sysname == "Darwin":
+-        return _autostart_macos()
+-    return _autostart_linux()
+-
+-
+-def _autostart_windows() -> dict:
+-    task_name = "OpenAICompatibleMCPSetupWizard"
+-    # Check if task already exists
+-    rc, out, _ = run(["schtasks", "/Query", "/TN", task_name], timeout=10)
+-    if rc == 0:
+-        return {"ok": True, "skipped": True, "message": f"任务 {task_name} 已存在"}
+-
+-    # Create a basic logon task that runs the wizard server (it serves a UI and a long-running MCP server
+-    # would be a separate concern; for the wizard, we just open the page on logon).
+-    py = python_exe()
+-    ps_cmd = (
+-        f"$a = New-ScheduledTaskAction -Execute '{py}' -Argument '{(WIZARD_DIR / 'server.py')}' "
+-        f"-WorkingDirectory '{WIZARD_DIR}'; "
+-        f"$t = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; "
+-        f"$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; "
+-        f"Register-ScheduledTask -TaskName '{task_name}' -Action $a -Trigger $t -Settings $s -Force"
+-    )
+-    rc, out, err = run(
+-        ["powershell.exe", "-NoProfile", "-Command", ps_cmd],
+-        timeout=30,
+-    )
+-    if rc != 0:
+-        return {"ok": False, "message": "schtasks 创建失败", "stderr": err}
+-    return {"ok": True, "message": f"已创建计划任务: {task_name}"}
+-
+-
+-def _autostart_macos() -> dict:
+-    label = "com.xiaobaotalks.openai-compatible-mcp.wizard"
+-    plist_dir = Path.home() / "Library" / "LaunchAgents"
+-    plist_dir.mkdir(parents=True, exist_ok=True)
+-    plist_path = plist_dir / f"{label}.plist"
+-    py = python_exe()
+-    content = f"""<?xml version="1.0" encoding="UTF-8"?>
+-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+-<plist version="1.0"><dict>
+-  <key>Label</key><string>{label}</string>
+-  <key>ProgramArguments</key>
+-  <array>
+-    <string>{py}</string>
+-    <string>{(WIZARD_DIR / 'server.py')}</string>
+-  </array>
+-  <key>WorkingDirectory</key><string>{WIZARD_DIR}</string>
+-  <key>RunAtLoad</key><true/>
+-</dict></plist>
+-"""
+-    plist_path.write_text(content, encoding="utf-8")
+-    rc, out, err = run(["launchctl", "load", str(plist_path)], timeout=10)
+-    return {
+-        "ok": rc == 0,
+-        "message": f"已创建 LaunchAgent: {plist_path}",
+-        "stderr": err if rc != 0 else "",
+-    }
+-
+-
+-def _autostart_linux() -> dict:
+-    autostart_dir = Path.home() / ".config" / "autostart"
+-    autostart_dir.mkdir(parents=True, exist_ok=True)
+-    desktop = autostart_dir / "openai-compatible-mcp-wizard.desktop"
+-    py = python_exe()
+-    desktop.write_text(
+-        f"""[Desktop Entry]
+-Type=Application
+-Name=OpenAI Compatible MCP Setup
+-Exec={py} {(WIZARD_DIR / 'server.py')}
+-Terminal=false
+-X-GNOME-Autostart-enabled=true
+-""",
+-        encoding="utf-8",
+-    )
+-    return {"ok": True, "message": f"已创建 autostart 入口: {desktop}"}
+-
+-
+-# --------------------------------------------------------------------------- #
+-# Launch proxy / claude in a new terminal window
+-# --------------------------------------------------------------------------- #
+-
+-
+-def _is_port_listening(host: str, port: int) -> bool:
+-    """Check if a TCP port is accepting connections (LISTEN/ESTABLISHED) on host."""
+-    import socket as _s
+-    with _s.socket(_s.AF_INET, _s.SOCK_STREAM) as s:
+-        s.settimeout(0.3)
+-        try:
+-            s.connect((host, port))
+-            return True
+-        except OSError:
+-            return False
+-
+-
+-def _spawn_windows(cmd: list[str], cwd: str | None = None, env: dict | None = None) -> tuple[bool, str]:
+-    """Spawn `cmd` in a brand new console window on Windows."""
+-    CREATE_NEW_CONSOLE = 0x00000010
+-    try:
+-        subprocess.Popen(
+-            list(cmd),
+-            cwd=cwd,
+-            env=env,
+-            creationflags=CREATE_NEW_CONSOLE,
+-            close_fds=True,
+-        )
+-        return True, "已在新 cmd 窗口启动"
+-    except FileNotFoundError as e:
+-        return False, f"找不到可执行文件: {e}"
+-    except Exception as e:  # noqa: BLE001
+-        return False, f"启动失败: {e}"
+-
+-
+-def _spawn_posix(cmd: list[str], cwd: str | None = None, env: dict | None = None) -> tuple[bool, str]:
+-    """Spawn `cmd` in a new terminal window on macOS/Linux."""
+-    import shlex
+-    import shutil
+-
+-    exports = ""
+-    for k, v in (env or {}).items():
+-        if v is None or v == "":
+-            continue
+-        exports += f"export {k}={shlex.quote(str(v))}; "
+-    quoted = " ".join(shlex.quote(c) for c in cmd)
+-    # 退出后按 Enter 才关,方便用户看报错
+-    shell_cmd = f"{exports}{quoted}; echo; echo '[Enter] 关闭此窗口'; read"
+-
+-    if sys.platform == "darwin":
+-        # 用 AppleScript 让 Terminal.app 新开一个标签
+-        try:
+-            subprocess.Popen(["osascript", "-e", f'tell application "Terminal" to do script "{shell_cmd}" activate'])
+-            return True, "已在 Terminal 新标签页启动"
+-        except Exception as e:  # noqa: BLE001
+-            return False, f"启动失败: {e}"
+-
+-    # Linux:按优先级试常见终端
+-    for term in ("gnome-terminal", "konsole", "alacritty", "xterm", "x-terminal-emulator"):
+-        if shutil.which(term):
+-            try:
+-                if term == "gnome-terminal":
+-                    subprocess.Popen([term, "--", "bash", "-c", shell_cmd], cwd=cwd)
+-                elif term == "konsole":
+-                    subprocess.Popen([term, "-e", "bash", "-c", shell_cmd], cwd=cwd)
+-                else:
+-                    subprocess.Popen([term, "-e", "bash", "-c", shell_cmd], cwd=cwd)
+-                return True, f"已在 {term} 新窗口启动"
+-            except Exception:
+-                continue
+-    return False, "找不到可用的终端模拟器(请安装 xterm / gnome-terminal)"
+-
+-
+-def _spawn(cmd: list[str], cwd: str | None = None, env: dict | None = None) -> tuple[bool, str]:
+-    """平台分发:Windows 走新控制台,POSIX 走新终端窗口。"""
+-    if sys.platform == "win32":
+-        return _spawn_windows(cmd, cwd=cwd, env=env)
+-    return _spawn_posix(cmd, cwd=cwd, env=env)
+-
+-
+-def _find_claude_launch_cmd() -> "Path | None":
+-    """从本文件向上找 setup/claude-launch.cmd(开发模式),找不到就返回 None。"""
+-    p = Path(__file__).resolve().parent
+-    for _ in range(6):
+-        for name in ("claude-launch.cmd", "claude-launch.sh"):
+-            cand = p / "setup" / name
+-            if cand.is_file():
+-                return cand
+-            cand2 = p / name
+-            if cand2.is_file():
+-                return cand2
+-        if p.parent == p:
+-            break
+-        p = p.parent
+-    return None
+-
+-
+-def start_proxy_in_window() -> dict:
+-    """POST /api/start-proxy:在**新窗口**启动 Codex 翻译代理 (127.0.0.1:7878)。
+-
+-    自动跳过已运行的情况。统一用 `openai-compatible-mcp --proxy` 主命令启动，
+-    不再依赖单独的 `openai-compatible-mcp-proxy` console script。
+-    """
+-    if _is_port_listening("127.0.0.1", 7878):
+-        return {
+-            "ok": True,
+-            "skipped": True,
+-            "message": "127.0.0.1:7878 已在监听,代理应该已经在跑,无需重复启动。",
+-            "command": [],
+-        }
+-
+-    cmd = [sys.executable, "-m", "openai_compatible_mcp", "--proxy"]
+-    ok, msg = _spawn(cmd)
+-    return {"ok": ok, "message": msg, "command": cmd, "skipped": False}
+-
+-
+-def start_claude_in_window() -> dict:
+-    """POST /api/start-claude:在新窗口启动 Claude Code,自动注入 DeepSeek env。
+-
+-    1) 优先用仓库里的 `setup/claude-launch.cmd`(自带 env 注入);
+-    2) Fallback:从 `~/.openai-compatible-mcp/proxy.json` 读 Key,手动 set env 后跑 `claude`。
+-    """
+-    launch = _find_claude_launch_cmd()
+-    if launch and sys.platform == "win32":
+-        # claude-launch.cmd 自己会注入 env
+-        cmd = [str(launch)]
+-        env = None
+-        used = f"claude-launch.cmd ({launch})"
+-    else:
+-        # 读 proxy.json 拿 key
+-        proxy_cfg = Path.home() / ".openai-compatible-mcp" / "proxy.json"
+-        api_key = ""
+-        base = "https://api.deepseek.com"
+-        if proxy_cfg.is_file():
+-            try:
+-                pj = json.loads(proxy_cfg.read_text(encoding="utf-8")) or {}
+-                api_key = (pj.get("deepseek_api_key") or "").strip()
+-                base = (pj.get("deepseek_api_base") or base).strip()
+-            except Exception:
+-                pass
+-        base_url = base.rstrip("/") + "/anthropic"
+-        env = {
+-            "ANTHROPIC_BASE_URL": base_url,
+-            "ANTHROPIC_AUTH_TOKEN": api_key,
+-            "ANTHROPIC_API_KEY": "",
+-            "ANTHROPIC_MODEL": "deepseek-v4-pro",
+-            "ANTHROPIC_DEFAULT_OPUS_MODEL": "deepseek-v4-pro",
+-            "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-v4-pro",
+-            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-v4-pro",
+-            "ANTHROPIC_SMALL_FAST_MODEL": "deepseek-v4-pro",
+-            "CLAUDE_CODE_EFFORT_LEVEL": "max",
+-        }
+-        # 找 claude 可执行文件
+-        import glob
+-        import shutil
+-        claude_exe: str | None = None
+-        if sys.platform == "win32":
+-            for cand in [
+-                shutil.which("claude"),
+-                shutil.which("claude.cmd"),
+-                *(glob.glob(r"C:\Users\*\AppData\Local\Microsoft\Windows\WinGet\Packages\anthropic.claude-code_*\anthropic.claude-code\tools\claude.exe") or []),
+-                *(glob.glob(os.path.expandvars(r"%APPDATA%\npm\claude.cmd")) or []),
+-                *(glob.glob(os.path.expandvars(r"%LOCALAPPDATA%\npm\claude.cmd")) or []),
+-            ]:
+-                if cand and os.path.isfile(cand):
+-                    claude_exe = cand
+-                    break
+-        else:
+-            claude_exe = shutil.which("claude")
+-        if not claude_exe:
+-            return {
+-                "ok": False,
+-                "error": "找不到 claude 命令,请先 `npm install -g @anthropic-ai/claude-code`",
+-                "command": [],
+-            }
+-        cmd = [claude_exe]
+-        used = f"claude + 注入 env ({claude_exe})"
+-
+-    ok, msg = _spawn(cmd, env=env)
+-    return {"ok": ok, "message": msg, "command": cmd, "used": used}
+-
+-
+-# --------------------------------------------------------------------------- #
+-# HTTP server
+-# --------------------------------------------------------------------------- #
+-
+-
+-class Handler(http.server.BaseHTTPRequestHandler):
+-    # Quieter logs
+-    def log_message(self, format, *args):  # noqa: A002
+-        sys.stderr.write(f"[http] {self.address_string()} - {format % args}\n")
+-
+-    def _send_json(self, status: int, payload: dict) -> None:
+-        body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+-        self.send_response(status)
+-        self.send_header("Content-Type", "application/json; charset=utf-8")
+-        self.send_header("Content-Length", str(len(body)))
+-        self.send_header("Access-Control-Allow-Origin", "*")
+-        self.end_headers()
+-        self.wfile.write(body)
+-
+-    def _read_json(self) -> dict:
+-        length = int(self.headers.get("Content-Length", "0") or 0)
+-        if length == 0:
+-            return {}
+-        raw = self.rfile.read(length)
+-        try:
+-            return json.loads(raw.decode("utf-8"))
+-        except Exception as e:  # noqa: BLE001
+-            return {"_error": f"invalid JSON: {e}"}
+-
+-    def do_OPTIONS(self):  # noqa: N802
+-        self.send_response(204)
+-        self.send_header("Access-Control-Allow-Origin", "*")
+-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+-        self.end_headers()
+-
+-    def do_GET(self):  # noqa: N802
+-        path = urllib.parse.urlsplit(self.path).path
+-        if path in ("/", "/index.html"):
+-            if not INDEX_HTML.exists():
+-                self.send_response(500)
+-                self.end_headers()
+-                self.wfile.write(b"index.html not found next to server.py")
+-                return
+-            data = INDEX_HTML.read_bytes()
+-            # v0.2.17: 注入版本号到 <title>
+-            data = data.replace(b"v__VERSION__", f"v{__version__}".encode("utf-8"), 1)
+-            self.send_response(200)
+-            self.send_header("Content-Type", "text/html; charset=utf-8")
+-            self.send_header("Content-Length", str(len(data)))
+-            self.end_headers()
+-            self.wfile.write(data)
+-            return
+-
+-        if path == "/api/env":
+-            self._send_json(200, detect_env())
+-            return
+-
+-        if path == "/api/providers":
+-            self._send_json(200, PROVIDERS)
+-            return
+-
+-        if path == "/api/health":
+-            self._send_json(200, {"ok": True, "ts": time.time()})
+-            return
+-
+-        self._send_json(404, {"error": "not found", "path": path})
+-
+-    def do_POST(self):  # noqa: N802
+-        path = urllib.parse.urlsplit(self.path).path
+-        body = self._read_json()
+-
+-        if path == "/api/install":
+-            self._send_json(200, install_package())
+-            return
+-
+-        if path == "/api/test":
+-            self._send_json(200, test_connection(
+-                body.get("provider", "deepseek"),
+-                body.get("api_key", ""),
+-                body.get("base_url", ""),
+-                body.get("model", "deepseek-v4-pro"),
+-            ))
+-            return
+-
+-        if path == "/api/configure":
+-            try:
+-                result = configure_clients(
+-                    provider=body.get("provider", "deepseek"),
+-                    api_key=body.get("api_key", ""),
+-                    base_url=body.get("base_url", ""),
+-                    model=body.get("model", ""),
+-                    clients=body.get("clients", []),
+-                    method=body.get("method", "uvx"),
+-                    codex_base_url=body.get("codex_base_url", ""),
+-                )
+-            except Exception as e:  # noqa: BLE001
+-                self._send_json(500, {"ok": False, "error": str(e)})
+-                return
+-            self._send_json(200, result)
+-            return
+-
+-        if path == "/api/autostart":
+-            self._send_json(200, install_autostart())
+-            return
+-
+-        if path == "/api/start-proxy":
+-            # 在新 cmd 窗口里启动 Codex 翻译代理 (127.0.0.1:7878)
+-            self._send_json(200, start_proxy_in_window())
+-            return
+-
+-        if path == "/api/start-claude":
+-            # 在新 cmd 窗口里启动 Claude Code(自动注入 DeepSeek env)
+-            self._send_json(200, start_claude_in_window())
+-            return
+-
+-        if path == "/api/open-folder":
+-            # open the install dir in the OS file manager
+-            p = body.get("path", str(WIZARD_DIR))
+-            sysname = platform.system()
+-            try:
+-                if sysname == "Windows":
+-                    os.startfile(p)  # type: ignore[attr-defined]
+-                elif sysname == "Darwin":
+-                    subprocess.Popen(["open", p])
+-                else:
+-                    subprocess.Popen(["xdg-open", p])
+-                self._send_json(200, {"ok": True})
+-            except Exception as e:  # noqa: BLE001
+-                self._send_json(500, {"ok": False, "error": str(e)})
+-            return
+-
+-        self._send_json(404, {"error": "not found", "path": path})
+-
+-
+-# --------------------------------------------------------------------------- #
+-# Entrypoint
+-# --------------------------------------------------------------------------- #
+-
+-
+-def is_port_in_use(port: int) -> bool:
+-    import socket as _s
+-    with _s.socket(_s.AF_INET, _s.SOCK_STREAM) as s:
+-        s.settimeout(0.3)
+-        try:
+-            s.connect((HOST, port))
+-            return True
+-        except OSError:
+-            return False
+-
+-
+-def main() -> int:
+-    info(f"Python     : {platform.python_version()}  ({python_exe()})")
+-    info(f"Working dir: {WIZARD_DIR}")
+-
+-    if is_port_in_use(PORT):
+-        info(f"端口 {PORT} 已被占用,假定已有实例在运行,直接打开浏览器")
+-        webbrowser.open(f"http://{HOST}:{PORT}/")
+-        return 0
+-
+-    httpd = socketserver.TCPServer((HOST, PORT), Handler)
+-    info(f"listening on http://{HOST}:{PORT}")
+-
+-    # Open browser in background, 1.5s delay to let the server start
+-    def _open():
+-        time.sleep(1.5)
+-        webbrowser.open(f"http://{HOST}:{PORT}/")
+-    threading.Thread(target=_open, daemon=True).start()
+-
+-    try:
+-        httpd.serve_forever()
+-    except KeyboardInterrupt:
+-        info("shutting down")
+-    finally:
+-        httpd.server_close()
+-    return 0
++    from openai_compatible_mcp import wizard as _wizard
++except ImportError as exc:  # pragma: no cover - env problem, not logic
++    raise SystemExit(
++        "找不到 openai_compatible_mcp 包。请在仓库根目录执行 `pip install -e .`，"
++        "或直接运行 `python -m openai_compatible_mcp --wizard`。\n"
++        f"(import error: {exc})"
++    )
++
++# 兼容历史上 `from server import configure_clients / PROVIDERS / main` 的调用方
++PROVIDERS = _wizard.PROVIDERS
++configure_clients = _wizard.configure_clients
++detect_env = _wizard.detect_env
++install_package = _wizard.install_package
++install_autostart = _wizard.install_autostart
++start_proxy_in_window = _wizard.start_proxy_in_window
++start_claude_in_window = _wizard.start_claude_in_window
++main = _wizard.main
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/src/openai_compatible_mcp/__init__.py b/src/openai_compatible_mcp/__init__.py
+index 4fa3f03..15963c5 100644
+--- a/src/openai_compatible_mcp/__init__.py
++++ b/src/openai_compatible_mcp/__init__.py
+@@ -5,4 +5,4 @@ Zero external dependencies - uses only the Python standard library.
+ """
+ from __future__ import annotations
+ 
+-__version__ = "0.2.22"
++__version__ = "0.2.23"
+diff --git a/src/openai_compatible_mcp/__main__.py b/src/openai_compatible_mcp/__main__.py
+index 4e0102d..d04e5cd 100644
+--- a/src/openai_compatible_mcp/__main__.py
++++ b/src/openai_compatible_mcp/__main__.py
+@@ -18,6 +18,7 @@ import platform
+ import shutil
+ import subprocess
+ import sys
++import time
+ from pathlib import Path
+ from typing import Any, Callable
+ 
+@@ -281,53 +282,79 @@ def _claude_code_extra_paths() -> dict[str, Path]:
+     }
+ 
+ 
++_CLAUDE_CODE_MODEL = "deepseek-v4-pro"
++_CLAUDE_CODE_ANTHROPIC_BASE = "https://api.deepseek.com/anthropic"
++
++
++def _claude_code_env(api_key: str) -> dict[str, str]:
++    """Claude Code 走 DeepSeek 所需的 ANTHROPIC_* 环境变量。"""
++    return {
++        "ANTHROPIC_BASE_URL": _CLAUDE_CODE_ANTHROPIC_BASE,
++        "ANTHROPIC_AUTH_TOKEN": api_key,
++        "ANTHROPIC_API_KEY": "",
++        "ANTHROPIC_MODEL": _CLAUDE_CODE_MODEL,
++        "ANTHROPIC_DEFAULT_OPUS_MODEL": _CLAUDE_CODE_MODEL,
++        "ANTHROPIC_DEFAULT_SONNET_MODEL": _CLAUDE_CODE_MODEL,
++        "ANTHROPIC_DEFAULT_HAIKU_MODEL": _CLAUDE_CODE_MODEL,
++        "ANTHROPIC_SMALL_FAST_MODEL": _CLAUDE_CODE_MODEL,
++        "CLAUDE_CODE_EFFORT_LEVEL": "max",
++    }
++
++
++def _merge_claude_code_settings(existing: dict, python_exe: str, api_key: str) -> dict:
++    """把 DeepSeek 相关设置合并进 ~/.claude/settings.json，保留其余字段。"""
++    merged = dict(existing or {})
++    env = dict(merged.get("env") or {})
++    env.update(_claude_code_env(api_key))
++    merged["env"] = env
++    merged["model"] = _CLAUDE_CODE_MODEL
++    merged.setdefault("skipIntroduction", True)
++    merged.setdefault("skipWelcome", True)
++    return _merge_mcp_config(merged, python_exe, api_key)
++
++
++def _merge_claude_code_onboarding(existing: dict, python_exe: str, api_key: str) -> dict:
++    """把跳过登录引导的标记合并进 ~/.claude.json，保留其余字段。"""
++    merged = dict(existing or {})
++    merged["hasCompletedOnboarding"] = True
++    return _merge_mcp_config(merged, python_exe, api_key)
++
++
+ def _write_claude_code_native_config(api_key: str, python_exe: str, dry_run: bool, log_fn: Callable[[str], None]) -> bool:
+     """直接写入 Claude Code 原生配置（跳过登录 + 走 DeepSeek，不依赖环境变量）。
+ 
+-    1. ~/.claude.json -> {"hasCompletedOnboarding": true} （跳过官方登录引导）
+-    2. ~/.claude/settings.json -> env + model + mcpServers （走 DeepSeek + 启用本 MCP 工具）
++    1. ~/.claude.json         -> hasCompletedOnboarding + mcpServers（合并，保留原有 projects 等）
++    2. ~/.claude/settings.json -> env + model + mcpServers（合并，保留 permissions / hooks 等）
++
++    原配置会先备份；文件存在但无法解析时跳过，绝不覆盖。
+     """
+     paths = _claude_code_extra_paths()
+-
+-    onboarding = {"hasCompletedOnboarding": True}
+-    settings: dict[str, Any] = {
+-        "env": {
+-            "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+-            "ANTHROPIC_AUTH_TOKEN": api_key,
+-            "ANTHROPIC_API_KEY": "",
+-            "ANTHROPIC_MODEL": "deepseek-v4-pro",
+-            "ANTHROPIC_DEFAULT_OPUS_MODEL": "deepseek-v4-pro",
+-            "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-v4-pro",
+-            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-v4-pro",
+-            "ANTHROPIC_SMALL_FAST_MODEL": "deepseek-v4-pro",
+-            "CLAUDE_CODE_EFFORT_LEVEL": "max",
+-        },
+-        "model": "deepseek-v4-pro",
+-        "skipIntroduction": True,
+-        "skipWelcome": True,
++    builders: dict[str, Callable[[dict], dict]] = {
++        "onboarding": lambda existing: _merge_claude_code_onboarding(existing, python_exe, api_key),
++        "settings": lambda existing: _merge_claude_code_settings(existing, python_exe, api_key),
+     }
+-    # 额外挂入我们的 MCP 工具，让 Claude Code 对话中也能调用 chat / list_models
+-    servers = settings.get("mcpServers") or {}
+-    if isinstance(servers, dict):
+-        servers["openai-compatible"] = _make_mcp_entry(python_exe, api_key)
+-    settings["mcpServers"] = servers
+ 
+     any_written = False
+-    for name, payload in (("onboarding", onboarding), ("settings", settings)):
++    for name, build in builders.items():
+         path = paths[name]
++        existing = _read_json_object(path)
++        if existing is None:
++            log_fn(
++                f"[claude_code/{name}] 跳过 - 无法解析 {path}；"
++                f"为避免覆盖你的原配置，请先修好或移走该文件"
++            )
++            continue
++        payload = build(existing)
+         if dry_run:
+             log_fn(f"[claude_code/{name}] (dry-run) 会写入: {path}")
+             log_fn(json.dumps(payload, indent=2, ensure_ascii=False))
+             continue
+         try:
+-            path.parent.mkdir(parents=True, exist_ok=True)
+-            with path.open("w", encoding="utf-8") as f:
+-                json.dump(payload, f, indent=2, ensure_ascii=False)
+-            log_fn(f"[claude_code/{name}] 已写入: {path}")
+-            any_written = True
++            if _write_json(path, payload, log_fn, f"claude_code/{name}"):
++                any_written = True
+         except PermissionError as e:
+             log_fn(f"[claude_code/{name}] 权限不足 - {path}: {e}")
+-        except Exception as e:
++        except OSError as e:
+             log_fn(f"[claude_code/{name}] 写入失败 - {path}: {e}")
+     return any_written
+ 
+@@ -352,6 +379,66 @@ def _merge_mcp_config(existing: dict, python_exe: str, api_key: str | None) -> d
+     return merged
+ 
+ 
++# -- 安全的配置文件读写（合并 + 备份 + 原子写） -----------------------------
++
++# 每个文件在本次进程里只备份一次（settings.json 可能被写两轮）
++_BACKED_UP_PATHS: set[str] = set()
++
++
++def _read_json_object(path: Path) -> dict[str, Any] | None:
++    """读取 JSON 对象。
++
++    文件不存在返回 {}；文件存在但无法解析返回 None —— 调用方在这种情况
++    必须跳过写入，否则会不可逆地丢掉用户原配置。
++    """
++    if not path.is_file():
++        return {}
++    try:
++        # utf-8-sig：容忍 Windows 工具写出的 BOM
++        with path.open("r", encoding="utf-8-sig") as f:
++            data = json.load(f)
++    except (OSError, ValueError):
++        return None
++    return data if isinstance(data, dict) else None
++
++
++def _backup_once(path: Path, log_fn: Callable[[str], None]) -> None:
++    """首次改写前保留一份 .bak-<时间戳>，便于用户回滚。"""
++    key = str(path)
++    if key in _BACKED_UP_PATHS or not path.is_file():
++        return
++    _BACKED_UP_PATHS.add(key)
++    backup = path.with_name(f"{path.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
++    try:
++        shutil.copy2(path, backup)
++        log_fn(f"[backup] 已备份原配置: {backup}")
++    except OSError as e:
++        log_fn(f"[backup] 备份失败(继续写入): {e}")
++
++
++def _write_json(
++    path: Path,
++    data: dict,
++    log_fn: Callable[[str], None],
++    label: str,
++) -> bool:
++    """原子写入 JSON；内容与现有文件一致时跳过，返回是否真的写了。"""
++    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
++    try:
++        if path.is_file() and path.read_text(encoding="utf-8") == text:
++            log_fn(f"[{label}] 无变化，跳过: {path}")
++            return False
++    except OSError:
++        pass
++    _backup_once(path, log_fn)
++    path.parent.mkdir(parents=True, exist_ok=True)
++    tmp = path.with_name(path.name + ".tmp")
++    tmp.write_text(text, encoding="utf-8")
++    tmp.replace(path)
++    log_fn(f"[{label}] 已写入: {path}")
++    return True
++
++
+ def _bg_dir() -> Path:
+     return Path.home() / ".openai-compatible-mcp"
+ 
+@@ -531,14 +618,13 @@ def _install_config(target_client: str | None, api_key: str | None, dry_run: boo
+ 
+     any_written = False
+     for name, path in targets:
+-        existing: dict = {}
+-        if path.is_file():
+-            try:
+-                with path.open("r", encoding="utf-8") as f:
+-                    existing = json.load(f)
+-            except Exception as e:
+-                log_fn(f"[{name}] 跳过 - 无法读取 {path}: {e}")
+-                continue
++        existing = _read_json_object(path)
++        if existing is None:
++            log_fn(
++                f"[{name}] 跳过 - 无法解析 {path}；"
++                f"为避免覆盖你的原配置，请先修好或移走该文件"
++            )
++            continue
+ 
+         new_cfg = _merge_mcp_config(existing, python_exe, effective_key)
+ 
+@@ -548,14 +634,11 @@ def _install_config(target_client: str | None, api_key: str | None, dry_run: boo
+             continue
+ 
+         try:
+-            path.parent.mkdir(parents=True, exist_ok=True)
+-            with path.open("w", encoding="utf-8") as f:
+-                json.dump(new_cfg, f, indent=2, ensure_ascii=False)
+-            log_fn(f"[{name}] 已写入: {path}")
+-            any_written = True
++            if _write_json(path, new_cfg, log_fn, name):
++                any_written = True
+         except PermissionError as e:
+             log_fn(f"[{name}] 权限不足 - {path}: {e}")
+-        except Exception as e:
++        except OSError as e:
+             log_fn(f"[{name}] 写入失败 - {path}: {e}")
+ 
+     # 对 Claude Code 额外写入原生配置（跳过登录引导 + 走 DeepSeek 网关，不需要用户再手工建 JSON）
+@@ -626,7 +709,7 @@ def main(argv: list[str] | None = None) -> int:
+         action="store_true",
+         help=(
+             "启动 Codex → DeepSeek 翻译代理(默认监听 127.0.0.1:7878)。"
+-            " Flask / httpx 会在首次运行时自动 pip install。"
++            "需要额外依赖: pip install \"openai-compatible-mcp[proxy]\"。"
+         ),
+     )
+     mode.add_argument(
+@@ -725,7 +808,12 @@ def main(argv: list[str] | None = None) -> int:
+         if args.api_key:
+             os.environ["DEEPSEEK_API_KEY"] = args.api_key
+             print(f"[openai-compatible-mcp] 已通过 --api-key 注入 DEEPSEEK_API_KEY", file=sys.stderr, flush=True)
+-        from openai_compatible_mcp import proxy_server
++        try:
++            from openai_compatible_mcp import proxy_server
++        except ImportError as e:
++            # proxy_server 会给出"缺哪个包 / 怎么装"的提示，这里只负责友好退出
++            print(f"[openai-compatible-mcp] {e}", file=sys.stderr)
++            return 1
+         try:
+             proxy_server.main()
+         except KeyboardInterrupt:
+diff --git a/src/openai_compatible_mcp/client.py b/src/openai_compatible_mcp/client.py
+index 40854d1..d173bce 100644
+--- a/src/openai_compatible_mcp/client.py
++++ b/src/openai_compatible_mcp/client.py
+@@ -80,6 +80,21 @@ def resolve_model(name: str | None) -> str:
+     return MODEL_ALIASES.get(name, name)
+ 
+ 
++def chat_completions_url(base_url: str | None = None) -> str:
++    """Build the chat completions endpoint from a (possibly `/v1`-suffixed) base URL.
++
++    Users routinely configure endpoints that already end in `/v1`
++    (OpenAI, Groq, OpenRouter, LM Studio, ...); appending `/v1` again would
++    produce `/v1/v1/chat/completions` and a 404.
++    """
++    base = (base_url or get_config()["base_url"]).strip().rstrip("/")
++    if base.endswith("/chat/completions"):
++        return base
++    if not base.endswith("/v1"):
++        base += "/v1"
++    return base + "/chat/completions"
++
++
+ class ChatError(RuntimeError):
+     """Raised when the upstream chat API returns an error or is unreachable."""
+ 
+@@ -170,7 +185,7 @@ def chat(
+         body.setdefault("reasoning_effort", "medium")
+ 
+     data = _http_post_json(
+-        f"{cfg['base_url']}/v1/chat/completions",
++        chat_completions_url(cfg["base_url"]),
+         body,
+         headers,
+         timeout or DEFAULT_TIMEOUT,
+diff --git a/src/openai_compatible_mcp/proxy_server.py b/src/openai_compatible_mcp/proxy_server.py
+index e0120b5..104f9d7 100644
+--- a/src/openai_compatible_mcp/proxy_server.py
++++ b/src/openai_compatible_mcp/proxy_server.py
+@@ -9,9 +9,7 @@ from __future__ import annotations
+ 
+ import json
+ import os
+-import re
+ import signal
+-import subprocess
+ import sys
+ import time
+ import uuid
+@@ -20,32 +18,32 @@ from typing import Any, Generator
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# Optional deps auto-install: 让用户只 `pip install openai-compatible-mcp`
+-# 就能用 `openai-compatible-mcp --proxy`,不用单独装 flask / httpx。
++# Optional dependencies: the proxy needs Flask + httpx, the MCP server does not.
++# They are declared as the `proxy` extra; never install packages at import time.
+ # ---------------------------------------------------------------------------
+-def _ensure_deps():
+-    missing = []
+-    try:
+-        import flask  # noqa: F401
+-    except ImportError:
+-        missing.append("flask")
+-    try:
+-        import httpx  # noqa: F401
+-    except ImportError:
+-        missing.append("httpx")
+-    if missing:
+-        print(f"[proxy] 缺少依赖: {missing}, 正在自动安装...", file=sys.stderr)
+-        subprocess.check_call(
+-            [sys.executable, "-m", "pip", "install", "--quiet", *missing]
+-        )
+-        print("[proxy] 依赖安装完成", file=sys.stderr)
+-
+-
+-_ensure_deps()
++_MISSING: list[str] = []
++try:
++    import httpx  # noqa: F401
++except ImportError:
++    _MISSING.append("httpx")
++try:
++    import flask  # noqa: F401
++except ImportError:
++    _MISSING.append("flask")
++
++if _MISSING:
++    raise ImportError(
++        "代理模式需要额外依赖: "
++        + ", ".join(_MISSING)
++        + "。请执行 `python -m pip install \"openai-compatible-mcp[proxy]\"`"
++        + "（或 `python -m pip install flask httpx`）后重试。"
++    )
+ 
+ import httpx  # noqa: E402
+ from flask import Flask, Response, jsonify, request, stream_with_context  # noqa: E402
+ 
++from .client import chat_completions_url  # noqa: E402
++
+ # ---------------------------------------------------------------------------
+ # Configuration
+ # ---------------------------------------------------------------------------
+@@ -98,17 +96,31 @@ _CFG_STATE: dict = {
+ 
+ 
+ def _persist_config() -> bool:
+-    """把当前 _CFG_STATE 同步写到 ~/.openai-compatible-mcp/proxy.json。"""
++    """把当前 _CFG_STATE 同步写到 ~/.openai-compatible-mcp/proxy.json。
++
++    先读回原文件再更新受管字段，避免丢掉用户手写的 proxy_host / verbose 等设置。
++    """
+     try:
+         _CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+-        payload = {
++        payload: dict = {}
++        if _CONFIG_PATH.is_file():
++            try:
++                existing = json.loads(_CONFIG_PATH.read_text(encoding="utf-8"))
++                if isinstance(existing, dict):
++                    payload = existing
++            except (OSError, json.JSONDecodeError):
++                payload = {}
++        payload.update({
+             "deepseek_api_base": _CFG_STATE["deepseek_api_base"],
+             "deepseek_api_key": _CFG_STATE["deepseek_api_key"],
+             "default_model": _CFG_STATE["default_model"],
+             "model_map": _CFG_STATE["model_map"],
+-        }
+-        with _CONFIG_PATH.open("w", encoding="utf-8") as f:
+-            json.dump(payload, f, indent=2, ensure_ascii=False)
++        })
++        tmp = _CONFIG_PATH.with_name(_CONFIG_PATH.name + ".tmp")
++        tmp.write_text(
++            json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
++        )
++        tmp.replace(_CONFIG_PATH)
+         return True
+     except Exception as e:  # noqa: BLE001
+         print(f"[proxy] WARN 写 {_CONFIG_PATH} 失败: {e}", file=sys.stderr)
+@@ -158,15 +170,18 @@ def log(*args):
+ # Request translation: Responses API -> Chat Completions
+ # ---------------------------------------------------------------------------
+ def map_model(model: str) -> str:
++    """把客户端请求的模型名映射成上游模型名（读取实时配置，支持热更新）。"""
++    model_map = _CFG_STATE.get("model_map") or MODEL_MAP
++    default = _CFG_STATE.get("default_model") or DEFAULT_MODEL
+     if not model:
+-        return DEFAULT_MODEL
+-    if model in MODEL_MAP:
+-        return MODEL_MAP[model]
++        return default
++    if model in model_map:
++        return model_map[model]
+     # best-effort fallback
+     m = model.lower()
+     if "reason" in m or "r1" in m:
+         return "deepseek-reasoner"
+-    return DEFAULT_MODEL
++    return default
+ 
+ 
+ def _content_to_chat(content: Any) -> Any:
+@@ -974,7 +989,7 @@ def api_test():
+     import httpx as _httpx
+     try:
+         r = _httpx.post(
+-            _base().rstrip("/") + "/v1/chat/completions",
++            chat_completions_url(_base()),
+             headers={"Authorization": "Bearer " + _key(), "Content-Type": "application/json"},
+             json={"model": _CFG_STATE["default_model"], "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1},
+             timeout=15.0,
+@@ -1000,7 +1015,8 @@ def health():
+ def list_models():
+     seen = set()
+     data = []
+-    for slug in sorted(set(list(MODEL_MAP.keys()) + ["deepseek-chat", "deepseek-reasoner"])):
++    known = set((_CFG_STATE.get("model_map") or {}).keys()) | {"deepseek-chat", "deepseek-reasoner"}
++    for slug in sorted(known):
+         if slug in seen:
+             continue
+         seen.add(slug)
+@@ -1018,7 +1034,7 @@ def _upstream_headers(req) -> dict:
+     return {
+         "Authorization": f"Bearer {api_key}" if api_key else "",
+         "Content-Type": "application/json",
+-        "Accept": "application/json" if False else "*/*",
++        "Accept": "*/*",
+     }
+ 
+ 
+@@ -1042,28 +1058,27 @@ def _proxy_request():
+     headers = _upstream_headers(request)
+ 
+     if chat_req["stream"]:
+-        client = httpx.Client(timeout=UPSTREAM_TIMEOUT)
+-
+         def generate():
+-            with client.stream(
+-                "POST",
+-                f"{_base()}/v1/chat/completions",
+-                json=chat_req,
+-                headers=headers,
+-            ) as r:
+-                if r.status_code >= 400:
+-                    err_text = r.read().decode("utf-8", errors="ignore")
+-                    err_obj = {
+-                        "error": {
+-                            "message": err_text or r.reason_phrase,
+-                            "type": "upstream_error",
+-                            "code": str(r.status_code),
++            with httpx.Client(timeout=UPSTREAM_TIMEOUT) as client:
++                with client.stream(
++                    "POST",
++                    chat_completions_url(_base()),
++                    json=chat_req,
++                    headers=headers,
++                ) as r:
++                    if r.status_code >= 400:
++                        err_text = r.read().decode("utf-8", errors="ignore")
++                        err_obj = {
++                            "error": {
++                                "message": err_text or r.reason_phrase,
++                                "type": "upstream_error",
++                                "code": str(r.status_code),
++                            }
+                         }
+-                    }
+-                    yield _sse("error", err_obj)
+-                    return
+-                # Pass through the upstream lines, translating to Responses SSE.
+-                yield from translate_sse_stream(r.iter_lines(), body)
++                        yield _sse("error", err_obj)
++                        return
++                    # Pass through the upstream lines, translating to Responses SSE.
++                    yield from translate_sse_stream(r.iter_lines(), body)
+ 
+         resp = Response(stream_with_context(generate()), mimetype="text/event-stream")
+         resp.headers["Cache-Control"] = "no-cache"
+@@ -1074,7 +1089,7 @@ def _proxy_request():
+     try:
+         with httpx.Client(timeout=UPSTREAM_TIMEOUT) as client:
+             r = client.post(
+-                f"{_base()}/v1/chat/completions",
++                chat_completions_url(_base()),
+                 json=chat_req,
+                 headers=headers,
+             )
+@@ -1159,7 +1174,7 @@ def main(background: bool = False):
+         print(f"[proxy] Log file: {_LOG_PATH}", flush=True)
+     else:
+         print(f"Proxy listening on http://{host}:{port}", flush=True)
+-        print(f"Forwarding to {_base()}/v1/chat/completions", flush=True)
++        print(f"Forwarding to {chat_completions_url(_base())}", flush=True)
+         print("Endpoints: POST /responses  (or /v1/responses), GET /v1/models, GET /health", flush=True)
+ 
+     # 注册信号处理,优雅退出
+diff --git a/src/openai_compatible_mcp/server.py b/src/openai_compatible_mcp/server.py
+index f42193d..985ed1d 100644
+--- a/src/openai_compatible_mcp/server.py
++++ b/src/openai_compatible_mcp/server.py
+@@ -1,8 +1,12 @@
+-"""Minimal MCP stdio server (JSON-RPC 2.0 over Content-Length framed stdin/stdout).
++"""Minimal MCP stdio server (JSON-RPC 2.0, newline-delimited messages).
+ 
+ Implements just enough of the Model Context Protocol spec to expose tools to
+ MCP clients (Claude Desktop, Cursor, Claude Code, etc.).
+ 
++Transport per the MCP spec: one JSON-RPC message per line on stdin/stdout,
++messages MUST NOT contain embedded newlines. The legacy Content-Length framing
++used by <=0.2.22 is still accepted on input so old clients keep working.
++
+ No third-party dependencies - uses only the Python standard library.
+ """
+ from __future__ import annotations
+@@ -11,33 +15,64 @@ import json
+ import sys
+ from typing import Any, Callable
+ 
+-PROTOCOL_VERSION = "2024-11-05"
++from . import __version__ as SERVER_VERSION
++
+ SERVER_NAME = "openai-compatible-mcp"
+-SERVER_VERSION = "0.2.0"
++
++# Protocol revisions this server can speak (handshake-based ones).
++# Clients ask for a version in `initialize`; we echo it when supported.
++SUPPORTED_PROTOCOL_VERSIONS = (
++    "2024-11-05",
++    "2025-03-26",
++    "2025-06-18",
++    "2025-11-25",
++)
++PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[-1]
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# stdio transport (Content-Length framing per JSON-RPC over stdio)
++# stdio transport (newline-delimited JSON)
+ # ---------------------------------------------------------------------------
+ def _send(payload: dict) -> None:
+-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+-    header = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+-    sys.stdout.buffer.write(header + body)
++    """Write one JSON-RPC message as a single line on stdout."""
++    line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
++    sys.stdout.buffer.write(line + b"\n")
+     sys.stdout.buffer.flush()
+ 
+ 
+ def _read() -> dict | None:
+-    headers: dict[str, str] = {}
++    """Read one JSON-RPC message from stdin (None on EOF)."""
+     while True:
+         line = sys.stdin.buffer.readline()
+         if not line:
+             return None
+-        if line in (b"\r\n", b"\n"):
+-            break
++        stripped = line.strip()
++        if not stripped:
++            continue
++        if stripped.lower().startswith(b"content-length:"):
++            return _read_content_length_framed(stripped)
++        return json.loads(stripped.decode("utf-8"))
++
++
++def _read_content_length_framed(first_line: bytes) -> dict | None:
++    """Backwards compatibility: read a Content-Length framed message."""
++    headers: dict[str, str] = {}
++    line = first_line
++    while True:
+         if b":" in line:
+             k, v = line.split(b":", 1)
+-            headers[k.decode("ascii").strip().lower()] = v.decode("ascii").strip()
+-    length = int(headers.get("content-length", "0"))
++            headers[k.decode("ascii", "replace").strip().lower()] = v.decode(
++                "ascii", "replace"
++            ).strip()
++        line = sys.stdin.buffer.readline()
++        if not line:
++            return None
++        if not line.strip():
++            break
++    try:
++        length = int(headers.get("content-length", "0"))
++    except ValueError:
++        return None
+     if length <= 0:
+         return None
+     body = b""
+@@ -86,20 +121,32 @@ class MCPServer:
+         msg_id = msg.get("id")
+         params = msg.get("params") or {}
+ 
++        # Client -> server responses / unknown shapes: nothing to answer.
++        if not method:
++            return None
++
++        # JSON-RPC notifications never get a response, not even an error.
++        if "id" not in msg or method.startswith("notifications/"):
++            self._log(f"notification: {method}")
++            return None
++
+         if method == "initialize":
++            requested = params.get("protocolVersion")
++            version = (
++                requested
++                if requested in SUPPORTED_PROTOCOL_VERSIONS
++                else PROTOCOL_VERSION
++            )
+             return {
+                 "jsonrpc": "2.0",
+                 "id": msg_id,
+                 "result": {
+-                    "protocolVersion": PROTOCOL_VERSION,
++                    "protocolVersion": version,
+                     "serverInfo": {"name": self.name, "version": self.version},
+                     "capabilities": {"tools": {}},
+                 },
+             }
+ 
+-        if method == "notifications/initialized":
+-            return None  # notification, no response
+-
+         if method == "ping":
+             return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+ 
+diff --git a/src/openai_compatible_mcp/wizard.py b/src/openai_compatible_mcp/wizard.py
+index dcca656..4a21e94 100644
+--- a/src/openai_compatible_mcp/wizard.py
++++ b/src/openai_compatible_mcp/wizard.py
+@@ -196,22 +196,36 @@ def install_package() -> dict:
+ 
+ 
+ def test_connection(provider: str, api_key: str, base_url: str, model: str) -> dict:
+-    """Try a single chat completion to verify config."""
++    """Try a single chat completion to verify config.
++
++    The key is passed through the environment, not through `python -c ...`,
++    because command lines are visible in the process list of other users.
++    """
+     py = python_exe()
++    env = os.environ.copy()
++    env["OPENAI_COMPATIBLE_MCP_API_KEY"] = api_key
++    if base_url:
++        env["OPENAI_COMPATIBLE_MCP_BASE_URL"] = base_url
++    if model:
++        env["OPENAI_COMPATIBLE_MCP_DEFAULT_MODEL"] = model
++    # 在仓库里直接跑向导（未 pip install）时，让子进程也能 import 到本包
++    src_dir = Path(__file__).resolve().parent.parent
++    if src_dir.name == "src":
++        parts = [str(src_dir)]
++        if env.get("PYTHONPATH"):
++            parts.append(env["PYTHONPATH"])
++        env["PYTHONPATH"] = os.pathsep.join(parts)
++
+     snippet = f"""
+-import json, os
+-os.environ['OPENAI_COMPATIBLE_MCP_API_KEY'] = {api_key!r}
+-os.environ['OPENAI_COMPATIBLE_MCP_BASE_URL'] = {base_url!r}
+-os.environ['OPENAI_COMPATIBLE_MCP_DEFAULT_MODEL'] = {model!r}
+ from openai_compatible_mcp.client import chat
+ try:
+-    r = chat([{{"role": "user", "content": "ping" if False else "ping (reply with one word: ok)"}}], model={model!r}, max_tokens=20)
++    r = chat([{{"role": "user", "content": "ping (reply with one word: ok)"}}], model={model!r}, max_tokens=20)
+     print("OK")
+     print(repr(r)[:300])
+ except Exception as e:
+     print("ERROR:", type(e).__name__, str(e)[:500])
+ """
+-    rc, out, err = run([py, "-c", snippet], timeout=60)
++    rc, out, err = run([py, "-c", snippet], timeout=60, env=env)
+     return {"ok": rc == 0 and "OK" in out, "stdout": out, "stderr": err}
+ 
+ 
+@@ -669,8 +683,8 @@ def _autostart_windows() -> dict:
+     # would be a separate concern; for the wizard, we just open the page on logon).
+     py = python_exe()
+     ps_cmd = (
+-        f"$a = New-ScheduledTaskAction -Execute '{py}' -Argument '{(WIZARD_DIR / 'server.py')}' "
+-        f"-WorkingDirectory '{WIZARD_DIR}'; "
++        f"$a = New-ScheduledTaskAction -Execute '{py}' "
++        f"-Argument '-m openai_compatible_mcp --wizard' -WorkingDirectory '{Path.home()}'; "
+         f"$t = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; "
+         f"$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; "
+         f"Register-ScheduledTask -TaskName '{task_name}' -Action $a -Trigger $t -Settings $s -Force"
+@@ -697,9 +711,11 @@ def _autostart_macos() -> dict:
+   <key>ProgramArguments</key>
+   <array>
+     <string>{py}</string>
+-    <string>{(WIZARD_DIR / 'server.py')}</string>
++    <string>-m</string>
++    <string>openai_compatible_mcp</string>
++    <string>--wizard</string>
+   </array>
+-  <key>WorkingDirectory</key><string>{WIZARD_DIR}</string>
++  <key>WorkingDirectory</key><string>{Path.home()}</string>
+   <key>RunAtLoad</key><true/>
+ </dict></plist>
+ """
+@@ -721,7 +737,7 @@ def _autostart_linux() -> dict:
+         f"""[Desktop Entry]
+ Type=Application
+ Name=OpenAI Compatible MCP Setup
+-Exec={py} {(WIZARD_DIR / 'server.py')}
++Exec={py} -m openai_compatible_mcp --wizard
+ Terminal=false
+ X-GNOME-Autostart-enabled=true
+ """,
+diff --git a/tests/smoke_test.py b/tests/smoke_test.py
+index a24f753..64cbeb7 100644
+--- a/tests/smoke_test.py
++++ b/tests/smoke_test.py
+@@ -2,6 +2,10 @@
+ 
+ Boots the server as a subprocess, speaks JSON-RPC over its stdio, and calls
+ each tool. Requires DEEPSEEK_API_KEY (or another provider key) in the env.
++
++Framing follows the MCP stdio spec: one JSON-RPC message per line. (Older
++versions of this test reused the server's own Content-Length framing, which
++is why the off-spec transport went unnoticed for so long.)
+ """
+ from __future__ import annotations
+ 
+@@ -16,30 +20,15 @@ SRC = REPO / "src"
+ 
+ 
+ def frame(payload: dict) -> bytes:
+-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+-    return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
++    """MCP stdio: newline-delimited JSON, no embedded newlines."""
++    return json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n"
+ 
+ 
+ def read_frame(stream) -> dict:
+-    headers: dict[str, str] = {}
+-    while True:
+-        line = stream.readline()
+-        if not line:
+-            raise EOFError("server closed the connection")
+-        line = line.strip()
+-        if not line:
+-            break
+-        if b":" in line:
+-            k, v = line.split(b":", 1)
+-            headers[k.decode("ascii").strip().lower()] = v.decode("ascii").strip()
+-    length = int(headers["content-length"])
+-    body = b""
+-    while len(body) < length:
+-        chunk = stream.read(length - len(body))
+-        if not chunk:
+-            raise EOFError("server closed mid-message")
+-        body += chunk
+-    return json.loads(body.decode("utf-8"))
++    line = stream.readline()
++    if not line:
++        raise EOFError("server closed the connection")
++    return json.loads(line.decode("utf-8"))
+ 
+ 
+ def call(proc: subprocess.Popen, msg_id: int, method: str, params: dict | None = None) -> dict:
+diff --git a/tests/test_unit.py b/tests/test_unit.py
+index 7a95c61..eb6f6d7 100644
+--- a/tests/test_unit.py
++++ b/tests/test_unit.py
+@@ -1,11 +1,17 @@
+ """Unit tests that don't need network access."""
+ from __future__ import annotations
+ 
++import json
++import os
++import platform
++import subprocess
+ import sys
++import threading
+ from pathlib import Path
+ 
+ # Allow running from the repo root without installing
+-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
++REPO = Path(__file__).resolve().parent.parent
++sys.path.insert(0, str(REPO / "src"))
+ 
+ from openai_compatible_mcp import client, server
+ 
+@@ -184,6 +190,230 @@ def test_wizard_codex_uses_local_proxy_url(tmp_path, monkeypatch):
+     assert 'sk-\\"weird\\"' in toml
+ 
+ 
++# ---------------------------------------------------------------------------
++# stdio transport (MCP spec: newline-delimited JSON)
++# ---------------------------------------------------------------------------
++
++def _spawn_stdio_server():
++    env = os.environ.copy()
++    env["PYTHONPATH"] = str(REPO / "src")
++    env["PYTHONUNBUFFERED"] = "1"
++    return subprocess.Popen(
++        [sys.executable, "-m", "openai_compatible_mcp"],
++        stdin=subprocess.PIPE,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.DEVNULL,
++        env=env,
++        cwd=str(REPO),
++    )
++
++
++def _readline(proc: subprocess.Popen, timeout: float = 20.0) -> bytes:
++    """readline with a timeout so a transport bug fails instead of hanging."""
++    box: dict[str, bytes] = {}
++    reader = threading.Thread(target=lambda: box.update(line=proc.stdout.readline()), daemon=True)
++    reader.start()
++    reader.join(timeout)
++    assert not reader.is_alive(), "server did not answer within the timeout"
++    return box["line"]
++
++
++def test_stdio_transport_is_newline_delimited():
++    """MCP 规范要求 stdin/stdout 逐行 JSON；旧版 Content-Length 分帧客户端连不上。"""
++    proc = _spawn_stdio_server()
++    try:
++        init_msg = {
++            "jsonrpc": "2.0", "id": 1, "method": "initialize",
++            "params": {
++                "protocolVersion": "2025-06-18",
++                "capabilities": {},
++                "clientInfo": {"name": "pytest", "version": "0"},
++            },
++        }
++        proc.stdin.write(json.dumps(init_msg).encode("utf-8") + b"\n")
++        proc.stdin.flush()
++
++        raw = _readline(proc)
++        assert raw.endswith(b"\n"), "response must be newline-terminated"
++        body = raw.strip()
++        assert b"\n" not in body, "a message must not contain embedded newlines"
++        resp = json.loads(body)
++        assert resp["id"] == 1
++        assert resp["result"]["protocolVersion"] == "2025-06-18"
++
++        # 通知不应产生任何响应
++        proc.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
++        proc.stdin.write(b'{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n')
++        proc.stdin.flush()
++        tools = json.loads(_readline(proc).strip())
++        assert tools["id"] == 2
++        assert sorted(t["name"] for t in tools["result"]["tools"]) == ["chat", "list_models"]
++    finally:
++        proc.stdin.close()
++        try:
++            proc.wait(timeout=10)
++        except subprocess.TimeoutExpired:
++            proc.kill()
++
++
++def test_stdio_transport_still_accepts_legacy_content_length_framing():
++    """<=0.2.22 的客户端用 Content-Length 分帧；仍要能连上（只读兼容）。"""
++    proc = _spawn_stdio_server()
++    try:
++        payload = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "ping"}).encode("utf-8")
++        proc.stdin.write(
++            f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii") + payload
++        )
++        proc.stdin.flush()
++        assert json.loads(_readline(proc).strip())["id"] == 7
++    finally:
++        proc.stdin.close()
++        try:
++            proc.wait(timeout=10)
++        except subprocess.TimeoutExpired:
++            proc.kill()
++
++
++def test_server_negotiates_protocol_version():
++    s = server.MCPServer()
++    supported = server.SUPPORTED_PROTOCOL_VERSIONS
++    for version in supported:
++        resp = s._handle({
++            "jsonrpc": "2.0", "id": 1, "method": "initialize",
++            "params": {"protocolVersion": version},
++        })
++        assert resp["result"]["protocolVersion"] == version
++
++    # 客户端要求不支持的版本 -> 回落到最新支持版本
++    resp = s._handle({
++        "jsonrpc": "2.0", "id": 1, "method": "initialize",
++        "params": {"protocolVersion": "1999-01-01"},
++    })
++    assert resp["result"]["protocolVersion"] == supported[-1]
++
++
++def test_server_never_answers_notifications():
++    s = server.MCPServer()
++    # 未知通知也必须是静默的（回错误会破坏 JSON-RPC 通知语义）
++    assert s._handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {}}) is None
++    # 客户端发来的响应（没有 method）同样不该被回应
++    assert s._handle({"jsonrpc": "2.0", "id": 3, "result": {}}) is None
++
++
++# ---------------------------------------------------------------------------
++# URL building
++# ---------------------------------------------------------------------------
++
++def test_chat_completions_url_avoids_duplicate_v1():
++    assert client.chat_completions_url("https://api.deepseek.com") == (
++        "https://api.deepseek.com/v1/chat/completions"
++    )
++    assert client.chat_completions_url("https://api.openai.com/v1") == (
++        "https://api.openai.com/v1/chat/completions"
++    )
++    assert client.chat_completions_url("http://127.0.0.1:1234/v1/") == (
++        "http://127.0.0.1:1234/v1/chat/completions"
++    )
++    assert client.chat_completions_url("https://x.example/v1/chat/completions") == (
++        "https://x.example/v1/chat/completions"
++    )
++
++
++# ---------------------------------------------------------------------------
++# --install-config must never destroy existing user config
++# ---------------------------------------------------------------------------
++
++def _isolate_home(tmp_path, monkeypatch):
++    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
++    monkeypatch.setattr(platform, "system", lambda: "Linux")
++    for name in ("OPENAI_COMPATIBLE_MCP_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY"):
++        monkeypatch.delenv(name, raising=False)
++
++
++def test_install_config_preserves_existing_claude_config(tmp_path, monkeypatch):
++    """~/.claude.json 与 ~/.claude/settings.json 必须合并，而不是整份覆盖。"""
++    _isolate_home(tmp_path, monkeypatch)
++
++    settings = tmp_path / ".claude" / "settings.json"
++    settings.parent.mkdir(parents=True)
++    settings.write_text(json.dumps({
++        "permissions": {"allow": ["Bash(ls:*)"]},
++        "env": {"MY_OWN_VAR": "keep-me"},
++        "hooks": {"Stop": []},
++    }), encoding="utf-8")
++
++    onboarding = tmp_path / ".claude.json"
++    onboarding.write_text(json.dumps({
++        "projects": {"/tmp/proj": {"history": ["x"]}},
++        "mcpServers": {"other-server": {"command": "other"}},
++    }), encoding="utf-8")
++
++    from openai_compatible_mcp import __main__ as cli
++    rc = cli._install_config(
++        target_client="claude_code",
++        api_key="sk-test",
++        dry_run=False,
++        log_fn=lambda _m: None,
++    )
++    assert rc == 0
++
++    new_settings = json.loads(settings.read_text(encoding="utf-8"))
++    assert new_settings["permissions"] == {"allow": ["Bash(ls:*)"]}
++    assert new_settings["hooks"] == {"Stop": []}
++    assert new_settings["env"]["MY_OWN_VAR"] == "keep-me"
++    assert new_settings["env"]["ANTHROPIC_AUTH_TOKEN"] == "sk-test"
++    assert new_settings["env"]["ANTHROPIC_BASE_URL"] == "https://api.deepseek.com/anthropic"
++    assert new_settings["mcpServers"] and "openai-compatible" in new_settings["mcpServers"]
++
++    new_onboarding = json.loads(onboarding.read_text(encoding="utf-8"))
++    assert new_onboarding["projects"] == {"/tmp/proj": {"history": ["x"]}}
++    assert new_onboarding["hasCompletedOnboarding"] is True
++    assert new_onboarding["mcpServers"]["other-server"] == {"command": "other"}
++
++    # 原文件留了可回滚的备份
++    assert list((tmp_path / ".claude").glob("settings.json.bak-*"))
++
++
++def test_install_config_skips_unparsable_config(tmp_path, monkeypatch):
++    """配置文件存在但解析不了时，必须跳过而不是用默认值覆盖。"""
++    _isolate_home(tmp_path, monkeypatch)
++
++    settings = tmp_path / ".claude" / "settings.json"
++    settings.parent.mkdir(parents=True)
++    settings.write_text("{ this is not json", encoding="utf-8")
++
++    from openai_compatible_mcp import __main__ as cli
++    rc = cli._install_config(
++        target_client="claude_code",
++        api_key="sk-test",
++        dry_run=False,
++        log_fn=lambda _m: None,
++    )
++    assert rc == 0
++    assert settings.read_text(encoding="utf-8") == "{ this is not json"
++
++
++# ---------------------------------------------------------------------------
++# Wizard duplication guard
++# ---------------------------------------------------------------------------
++
++def test_wizard_assets_are_in_sync():
++    """setup/index.html 与打包用的 wizard_index.html 必须保持一致。"""
++    a = REPO / "setup" / "index.html"
++    b = REPO / "src" / "openai_compatible_mcp" / "wizard_index.html"
++    assert a.read_bytes() == b.read_bytes(), (
++        "两份向导页面已分叉：请同步 setup/index.html 与 "
++        "src/openai_compatible_mcp/wizard_index.html"
++    )
++
++
++def test_setup_server_is_thin_launcher():
++    """setup/server.py 只是启动器；逻辑只能存在于 wizard.py 一份。"""
++    text = (REPO / "setup" / "server.py").read_text(encoding="utf-8")
++    assert "def configure_clients" not in text
++    assert "openai_compatible_mcp import wizard" in text
++
++
+ if __name__ == "__main__":
+     test_resolve_model_uses_alias()
+     test_get_config_defaults()
