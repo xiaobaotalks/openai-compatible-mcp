@@ -80,6 +80,21 @@ def resolve_model(name: str | None) -> str:
     return MODEL_ALIASES.get(name, name)
 
 
+def chat_completions_url(base_url: str | None = None) -> str:
+    """Build the chat completions endpoint from a (possibly `/v1`-suffixed) base URL.
+
+    Users routinely configure endpoints that already end in `/v1`
+    (OpenAI, Groq, OpenRouter, LM Studio, ...); appending `/v1` again would
+    produce `/v1/v1/chat/completions` and a 404.
+    """
+    base = (base_url or get_config()["base_url"]).strip().rstrip("/")
+    if base.endswith("/chat/completions"):
+        return base
+    if not base.endswith("/v1"):
+        base += "/v1"
+    return base + "/chat/completions"
+
+
 class ChatError(RuntimeError):
     """Raised when the upstream chat API returns an error or is unreachable."""
 
@@ -170,7 +185,7 @@ def chat(
         body.setdefault("reasoning_effort", "medium")
 
     data = _http_post_json(
-        f"{cfg['base_url']}/v1/chat/completions",
+        chat_completions_url(cfg["base_url"]),
         body,
         headers,
         timeout or DEFAULT_TIMEOUT,

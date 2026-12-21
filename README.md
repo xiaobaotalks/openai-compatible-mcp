@@ -4,7 +4,7 @@
 
 **一个 [MCP](https://modelcontextprotocol.io) 服务器,桥接到任何 OpenAI 兼容的 Chat API**
 
-[![Version](https://img.shields.io/badge/version-0.2.22-blue?style=for-the-badge)](https://pypi.org/project/openai-compatible-mcp/)
+[![Version](https://img.shields.io/badge/version-0.2.23-blue?style=for-the-badge)](https://pypi.org/project/openai-compatible-mcp/)
 [![Python](https://img.shields.io/badge/python-3.9%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://pypi.org/project/openai-compatible-mcp/)
 [![License](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)](LICENSE)
 [![PyPI](https://img.shields.io/badge/pypi-install-orange?style=for-the-badge&logo=pypi&logoColor=white)](https://pypi.org/project/openai-compatible-mcp/)
@@ -22,11 +22,11 @@
 
 | 特性 | 说明 |
 |:---:|:---|
-| 🪶 **零依赖** | 仅用 Python 3.9+ 标准库,无需 `pip install` 第三方包 |
+| 🪶 **核心零依赖** | MCP stdio 服务器仅用 Python 3.9+ 标准库；仅代理模式（`--proxy`）需 `flask` + `httpx`（`pip install "openai-compatible-mcp[proxy]"`） |
 | 🔌 **万能兼容** | DeepSeek · OpenAI · Azure · OpenRouter · Together · Groq · llama.cpp |
 | 🎯 **模型别名** | `deepseek-v4-flash` → `deepseek-v4-flash` 等智能映射 |
 | 🧠 **推理提取** | 自动提取 `<think>...</think>` 中的 reasoning 内容 |
-| 🔄 **双模式** | MCP stdio + 直接 HTTP `/v1/chat/completions` |
+| 🔄 **双模式** | MCP stdio 服务 + Responses→Chat Completions 翻译代理 |
 | 🌐 **Web UI** | 浏览器可视化配置,热更新无需重启 |
 | 🖥️ **后台代理** | `--background` 后台运行,`--status`/`--stop` 管理 |
 | 📦 **极简代码** | ~400 行核心代码 |
@@ -166,6 +166,9 @@ export OPENAI_COMPATIBLE_MCP_DEFAULT_MODEL="my-model"
 ### 前台运行
 
 ```bash
+# 代理模式需要额外依赖（只需装一次）
+pip install "openai-compatible-mcp[proxy]"
+
 xbcode --proxy
 xbcode --proxy --api-key sk-你的key
 ```
@@ -216,14 +219,18 @@ PYTHONPATH=src python tests/smoke_test.py
 ```
 openai-compatible-mcp/
 ├── src/openai_compatible_mcp/
-│   ├── __main__.py        # CLI 入口
-│   ├── __init__.py        # MCP server + JSON-RPC
-│   ├── client.py          # API 调用封装
+│   ├── __main__.py        # CLI 入口（--wizard / --install-config / --proxy / --check）
+│   ├── server.py          # MCP stdio 服务器 + JSON-RPC（逐行 JSON 分帧）
+│   ├── client.py          # OpenAI 兼容 API 调用封装
+│   ├── wizard.py          # 配置向导（唯一实现）
+│   ├── wizard_index.html  # 向导页面（打包用副本）
 │   └── proxy_server.py    # Responses ↔ Chat 翻译代理
+├── setup/                 # 一键安装脚本 + 静态预览页
+│   ├── server.py          # 启动器：调用 wizard.py，不再复制逻辑
+│   └── index.html         # 与 wizard_index.html 保持同步
 ├── tests/
 │   ├── test_unit.py       # 单元测试
-│   └── smoke_test.py      # 冒烟测试
-├── setup/                 # 一键安装向导
+│   └── smoke_test.py      # 冒烟测试（需真 Key）
 └── pyproject.toml
 ```
 
@@ -233,12 +240,13 @@ openai-compatible-mcp/
 
 查看 [CHANGELOG.md](CHANGELOG.md) 了解完整变更历史。
 
-**v0.2.22 亮点:**
-- 🆕 `xbcode` 命令别名
-- 🆕 代理后台模式 (`--background` / `--status` / `--stop`)
-- 🐛 代理配置热更新修复
-- 🐛 移除 `globals()` 污染
-- ⚡ 优雅退出与信号处理
+**v0.2.23 亮点:**
+- 🐛 **MCP stdio 分帧改为规范要求的逐行 JSON**（旧版 Content-Length 分帧导致客户端连不上），仍兼容旧分帧
+- 🐛 `--install-config` 不再整份覆盖 `~/.claude.json` / `~/.claude/settings.json`：改为合并原有字段 + 自动备份
+- 🐛 代理模式不再在 import 时自动 `pip install`：缺依赖时给出明确安装提示，并新增 `[proxy]` extra
+- 🐛 `base_url` 已带 `/v1` 时不再拼出 `/v1/v1/chat/completions`
+- 🐛 通知类 JSON-RPC 消息不再被回错误；支持协议版本协商
+- ♻️ `setup/server.py` 改为启动器，向导逻辑只保留一份
 
 ---
 

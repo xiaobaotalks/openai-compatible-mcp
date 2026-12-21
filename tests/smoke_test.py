@@ -2,6 +2,10 @@
 
 Boots the server as a subprocess, speaks JSON-RPC over its stdio, and calls
 each tool. Requires DEEPSEEK_API_KEY (or another provider key) in the env.
+
+Framing follows the MCP stdio spec: one JSON-RPC message per line. (Older
+versions of this test reused the server's own Content-Length framing, which
+is why the off-spec transport went unnoticed for so long.)
 """
 from __future__ import annotations
 
@@ -16,30 +20,15 @@ SRC = REPO / "src"
 
 
 def frame(payload: dict) -> bytes:
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+    """MCP stdio: newline-delimited JSON, no embedded newlines."""
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n"
 
 
 def read_frame(stream) -> dict:
-    headers: dict[str, str] = {}
-    while True:
-        line = stream.readline()
-        if not line:
-            raise EOFError("server closed the connection")
-        line = line.strip()
-        if not line:
-            break
-        if b":" in line:
-            k, v = line.split(b":", 1)
-            headers[k.decode("ascii").strip().lower()] = v.decode("ascii").strip()
-    length = int(headers["content-length"])
-    body = b""
-    while len(body) < length:
-        chunk = stream.read(length - len(body))
-        if not chunk:
-            raise EOFError("server closed mid-message")
-        body += chunk
-    return json.loads(body.decode("utf-8"))
+    line = stream.readline()
+    if not line:
+        raise EOFError("server closed the connection")
+    return json.loads(line.decode("utf-8"))
 
 
 def call(proc: subprocess.Popen, msg_id: int, method: str, params: dict | None = None) -> dict:

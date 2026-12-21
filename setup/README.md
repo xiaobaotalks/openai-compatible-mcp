@@ -130,9 +130,10 @@ winget install astral-sh.uv
 ### Codex 配置项
 
 Codex CLI 走 OpenAI Responses API,而 DeepSeek/大多数 provider 只暴露
-Chat Completions API。向导会写一个 `model_providers.openai_compatible_mcp`
-块到 `~/.codex/config.toml`,但你仍然需要先跑一下 `proxy/server.py`(我们
-项目的最初版本)做协议转换,或者直接用 `chat` 工具调用。详见主 README。
+Chat Completions API。向导会写一个 `model_providers.openai_compatible`
+块到 `~/.codex/config.toml`,指向本机的翻译代理
+(`openai-compatible-mcp --proxy`,默认 `127.0.0.1:7878`),由它完成协议转换。
+代理模式需要额外依赖:`pip install "openai-compatible-mcp[proxy]"`。详见主 README。
 
 ### 修改后想重新配置
 
@@ -154,4 +155,7 @@ python server.py
 # 浏览器打开 http://127.0.0.1:8989
 ```
 
-修改 `index.html` 后刷新浏览器即可。修改 `server.py` 后需要 Ctrl+C 重启。
+`setup/server.py` 只是一个启动器,向导逻辑只有一份:
+`src/openai_compatible_mcp/wizard.py`。修改后在仓库根目录重启即可。
+修改 `setup/index.html` 时记得同步
+`src/openai_compatible_mcp/wizard_index.html`(测试会检查两者一致)。

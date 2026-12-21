@@ -3,6 +3,80 @@
 All notable changes to `openai-compatible-mcp` are documented here. Versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.2.23] - 2026-12-19
+
+### Fixed (MCP stdio transport)
+- **Newline-delimited framing**: `server.py` spoke LSP-style
+  `Content-Length` framing, but the MCP spec requires one JSON-RPC message per
+  line on stdin/stdout. Spec-compliant clients (Claude Desktop, Cursor, Claude
+  Code, Codex) could not complete `initialize` against the old transport. The
+  server now writes one message per line and still *accepts* legacy
+  `Content-Length` frames on input for backwards compatibility.
+- **Notifications are never answered**: every notification other than
+  `notifications/initialized` (e.g. `notifications/cancelled`) used to get an
+  error response with `id: null`, which is invalid JSON-RPC. Notifications and
+  client→server responses are now silent.
+- **Protocol version negotiation**: `initialize` echoes the client's requested
+  version when supported (`2024-11-05` … `2025-11-25`) and otherwise falls back
+  to the newest supported version, instead of always returning `2024-11-05`.
+- **Server version** is read from the package (`__version__`) instead of a
+  stale hard-coded `0.2.0`.
+
+### Fixed (`--install-config` data loss)
+- `~/.claude.json` and `~/.claude/settings.json` are now **merged** instead of
+  overwritten wholesale. Previously `_write_claude_code_native_config` replaced
+  both files with a minimal dict, irreversibly dropping `permissions`, `hooks`,
+  `projects`, other `mcpServers` entries and any unrelated settings.
+- Files are backed up once per run to `*.bak-<timestamp>` before the first
+  rewrite, writes are atomic (temp file + `replace`), and unchanged files are
+  skipped.
+- Config files that exist but cannot be parsed are **skipped** with a warning
+  instead of being replaced by defaults.
+
+### Fixed (proxy)
+- **No `pip install` at import time**: `proxy_server` used to run
+  `pip install flask httpx` as an import side effect. It now raises a clear
+  `ImportError` with install instructions, and `--proxy` exits with status 1.
+  The dependencies are declared as the `[proxy]` extra in `pyproject.toml`.
+- **No duplicated `/v1`**: `base_url`s that already end in `/v1` (OpenAI, Groq,
+  OpenRouter, LM Studio, …) produced `/v1/v1/chat/completions`. Both the MCP
+  client and the proxy now build the URL with `chat_completions_url()`.
+- `map_model()` / `/v1/models` now read the live `_CFG_STATE`, so changing the
+  model map via the web UI actually takes effect (previously the stale
+  module-level `MODEL_MAP` / `DEFAULT_MODEL` were used).
+- `_persist_config()` merges into the existing `proxy.json` instead of dropping
+  hand-written keys such as `proxy_host`, `verbose` or `upstream_timeout`
+  (writes are atomic now).
+- Streaming upstream client is closed properly; removed a dead
+  `Accept: "application/json" if False else "*/*"` expression.
+
+### Fixed (wizard)
+- **Single source of truth**: `setup/server.py` was a full copy of
+  `wizard.py` and had already drifted (different `_merge_codex_config`
+  ordering, missing `proxy.json` write). It is now a thin launcher that
+  imports `openai_compatible_mcp.wizard`, so the two can no longer diverge.
+  A regression test keeps `setup/index.html` and
+  `src/openai_compatible_mcp/wizard_index.html` byte-identical.
+- **Auto-start entries** pointed at `WIZARD_DIR/server.py`, a file that does
+  not exist in the package. All three platforms now launch
+  `python -m openai_compatible_mcp --wizard`.
+- **API key no longer leaks into the process list**: the wizard's connection
+  test embedded the key in a `python -c "..."` command line; it is now passed
+  through the child process environment.
+
+### Docs
+- Documented the `[proxy]` extra, corrected the "zero dependency" claim (core
+  only), the dual-mode description and the outdated project-structure /
+  provider-name notes in `setup/README.md`.
+
+### Tests
+- `tests/test_unit.py`: new regression tests for newline framing, legacy
+  framing compatibility, protocol negotiation, notification silence, URL
+  building, `--install-config` merge/backup/skip behaviour, wizard asset sync
+  and the setup launcher.
+- `tests/smoke_test.py` now speaks newline-delimited JSON instead of copying
+  the server's (previously wrong) framing.
+
 ## [0.2.22] - 2026-07-31
 
 ### Added
