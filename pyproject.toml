@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openai-compatible-mcp"
-version = "0.2.22"
+version = "0.2.23"
 description = "MCP server that bridges to any OpenAI-compatible chat API (DeepSeek, OpenAI, Azure, local llama.cpp, etc.)."
 readme = "README.md"
 license = "MIT"
@@ -24,6 +24,11 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
+# 代理模式（--proxy）需要 Flask + httpx；MCP stdio 服务本身零依赖。
+proxy = [
+    "flask>=2.0",
+    "httpx>=0.24",
+]
 dev = [
     "pytest>=7",
 ]

@@ -8,7 +8,7 @@ OpenRouter, Together, Groq, local llama.cpp, and friends.
 
 > **Default provider:** DeepSeek. Switch to any OpenAI-compatible endpoint with
 > a single environment variable.
-> **Version:** [v0.2.22](https://pypi.org/project/openai-compatible-mcp/0.2.22/)
+> **Version:** [v0.2.23](https://pypi.org/project/openai-compatible-mcp/0.2.23/)
 > — see [CHANGELOG.md](CHANGELOG.md) for recent fixes.
 > **Tip:** `openai-compatible-mcp` and `xbcode` are equivalent commands.
 
@@ -163,7 +163,8 @@ PYTHONPATH=src python tests/smoke_test.py
 
 ## Features
 
-- Zero third-party dependencies (Python 3.9+ stdlib only)
+- Core has zero third-party dependencies (Python 3.9+ stdlib only); only the
+  proxy mode needs `flask` + `httpx` (`pip install "openai-compatible-mcp[proxy]"`)
 - Works with **any** OpenAI-compatible chat API
 - Built-in wizard: 1 browser tab → 1 click → all clients configured
 - **Dual mode**: MCP stdio *and* direct HTTP `/v1/chat/completions`
@@ -243,6 +244,9 @@ converts Responses API requests to DeepSeek's Chat Completions API and back.
 ### Foreground
 
 ```bash
+# Proxy mode needs extra deps (once)
+pip install "openai-compatible-mcp[proxy]"
+
 # Standard foreground (blocks terminal)
 openai-compatible-mcp --proxy
 xbcode --proxy                    # shorthand
@@ -285,7 +289,7 @@ Open `http://127.0.0.1:7878/` in browser to:
 
 ---
 
-## Recent fixes (v0.2.13 → v0.2.22)
+## Recent fixes (v0.2.13 → v0.2.23)
 
 The wizard has gone through several bug fixes in the past week. If you have
 an **older** version, upgrading and re-applying the wizard is the fastest way
@@ -303,6 +307,7 @@ out of most "Codex says invalid TOML" or "wizard won't start" problems.
 | 0.2.20  | Robust relative import (top-level script mode)                               |
 | 0.2.21  | **Rename provider `openai_compatible_mcp` → `openai_compatible` (Codex reserved `openai` prefix) + stop writing `[mcp_servers.X]` by default + new `_strip_any_section` to clear any leftover blocks** |
 | 0.2.22  | **`xbcode` CLI alias + background proxy mode (`--background` / `--status` / `--stop`) + proxy hot-reload fix (stale constants → `_CFG_STATE` accessors) + removed `globals()` mutations + graceful signal handling** |
+| 0.2.23  | **Newline-delimited stdio framing (MCP spec; Content-Length still accepted on input) + `--install-config` merges instead of overwriting `~/.claude.json` / `~/.claude/settings.json` (with `.bak` backups) + no `pip install` at import time (`[proxy]` extra) + `base_url` ending in `/v1` no longer yields `/v1/v1/chat/completions` + notifications are never answered + protocol version negotiation + `setup/server.py` is now a thin launcher + wizard no longer leaks the API key into the process list** |
 
 See [CHANGELOG.md](CHANGELOG.md) for the full history.
 

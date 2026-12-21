@@ -18,6 +18,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -281,53 +282,79 @@ def _claude_code_extra_paths() -> dict[str, Path]:
     }
 
 
+_CLAUDE_CODE_MODEL = "deepseek-v4-pro"
+_CLAUDE_CODE_ANTHROPIC_BASE = "https://api.deepseek.com/anthropic"
+
+
+def _claude_code_env(api_key: str) -> dict[str, str]:
+    """Claude Code 走 DeepSeek 所需的 ANTHROPIC_* 环境变量。"""
+    return {
+        "ANTHROPIC_BASE_URL": _CLAUDE_CODE_ANTHROPIC_BASE,
+        "ANTHROPIC_AUTH_TOKEN": api_key,
+        "ANTHROPIC_API_KEY": "",
+        "ANTHROPIC_MODEL": _CLAUDE_CODE_MODEL,
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": _CLAUDE_CODE_MODEL,
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": _CLAUDE_CODE_MODEL,
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": _CLAUDE_CODE_MODEL,
+        "ANTHROPIC_SMALL_FAST_MODEL": _CLAUDE_CODE_MODEL,
+        "CLAUDE_CODE_EFFORT_LEVEL": "max",
+    }
+
+
+def _merge_claude_code_settings(existing: dict, python_exe: str, api_key: str) -> dict:
+    """把 DeepSeek 相关设置合并进 ~/.claude/settings.json，保留其余字段。"""
+    merged = dict(existing or {})
+    env = dict(merged.get("env") or {})
+    env.update(_claude_code_env(api_key))
+    merged["env"] = env
+    merged["model"] = _CLAUDE_CODE_MODEL
+    merged.setdefault("skipIntroduction", True)
+    merged.setdefault("skipWelcome", True)
+    return _merge_mcp_config(merged, python_exe, api_key)
+
+
+def _merge_claude_code_onboarding(existing: dict, python_exe: str, api_key: str) -> dict:
+    """把跳过登录引导的标记合并进 ~/.claude.json，保留其余字段。"""
+    merged = dict(existing or {})
+    merged["hasCompletedOnboarding"] = True
+    return _merge_mcp_config(merged, python_exe, api_key)
+
+
 def _write_claude_code_native_config(api_key: str, python_exe: str, dry_run: bool, log_fn: Callable[[str], None]) -> bool:
     """直接写入 Claude Code 原生配置（跳过登录 + 走 DeepSeek，不依赖环境变量）。
 
-    1. ~/.claude.json -> {"hasCompletedOnboarding": true} （跳过官方登录引导）
-    2. ~/.claude/settings.json -> env + model + mcpServers （走 DeepSeek + 启用本 MCP 工具）
+    1. ~/.claude.json         -> hasCompletedOnboarding + mcpServers（合并，保留原有 projects 等）
+    2. ~/.claude/settings.json -> env + model + mcpServers（合并，保留 permissions / hooks 等）
+
+    原配置会先备份；文件存在但无法解析时跳过，绝不覆盖。
     """
     paths = _claude_code_extra_paths()
-
-    onboarding = {"hasCompletedOnboarding": True}
-    settings: dict[str, Any] = {
-        "env": {
-            "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
-            "ANTHROPIC_AUTH_TOKEN": api_key,
-            "ANTHROPIC_API_KEY": "",
-            "ANTHROPIC_MODEL": "deepseek-v4-pro",
-            "ANTHROPIC_DEFAULT_OPUS_MODEL": "deepseek-v4-pro",
-            "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-v4-pro",
-            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-v4-pro",
-            "ANTHROPIC_SMALL_FAST_MODEL": "deepseek-v4-pro",
-            "CLAUDE_CODE_EFFORT_LEVEL": "max",
-        },
-        "model": "deepseek-v4-pro",
-        "skipIntroduction": True,
-        "skipWelcome": True,
+    builders: dict[str, Callable[[dict], dict]] = {
+        "onboarding": lambda existing: _merge_claude_code_onboarding(existing, python_exe, api_key),
+        "settings": lambda existing: _merge_claude_code_settings(existing, python_exe, api_key),
     }
-    # 额外挂入我们的 MCP 工具，让 Claude Code 对话中也能调用 chat / list_models
-    servers = settings.get("mcpServers") or {}
-    if isinstance(servers, dict):
-        servers["openai-compatible"] = _make_mcp_entry(python_exe, api_key)
-    settings["mcpServers"] = servers
 
     any_written = False
-    for name, payload in (("onboarding", onboarding), ("settings", settings)):
+    for name, build in builders.items():
         path = paths[name]
+        existing = _read_json_object(path)
+        if existing is None:
+            log_fn(
+                f"[claude_code/{name}] 跳过 - 无法解析 {path}；"
+                f"为避免覆盖你的原配置，请先修好或移走该文件"
+            )
+            continue
+        payload = build(existing)
         if dry_run:
             log_fn(f"[claude_code/{name}] (dry-run) 会写入: {path}")
             log_fn(json.dumps(payload, indent=2, ensure_ascii=False))
             continue
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2, ensure_ascii=False)
-            log_fn(f"[claude_code/{name}] 已写入: {path}")
-            any_written = True
+            if _write_json(path, payload, log_fn, f"claude_code/{name}"):
+                any_written = True
         except PermissionError as e:
             log_fn(f"[claude_code/{name}] 权限不足 - {path}: {e}")
-        except Exception as e:
+        except OSError as e:
             log_fn(f"[claude_code/{name}] 写入失败 - {path}: {e}")
     return any_written
 
@@ -350,6 +377,66 @@ def _merge_mcp_config(existing: dict, python_exe: str, api_key: str | None) -> d
     servers["openai-compatible"] = _make_mcp_entry(python_exe, api_key)
     merged["mcpServers"] = servers
     return merged
+
+
+# -- 安全的配置文件读写（合并 + 备份 + 原子写） -----------------------------
+
+# 每个文件在本次进程里只备份一次（settings.json 可能被写两轮）
+_BACKED_UP_PATHS: set[str] = set()
+
+
+def _read_json_object(path: Path) -> dict[str, Any] | None:
+    """读取 JSON 对象。
+
+    文件不存在返回 {}；文件存在但无法解析返回 None —— 调用方在这种情况
+    必须跳过写入，否则会不可逆地丢掉用户原配置。
+    """
+    if not path.is_file():
+        return {}
+    try:
+        # utf-8-sig：容忍 Windows 工具写出的 BOM
+        with path.open("r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _backup_once(path: Path, log_fn: Callable[[str], None]) -> None:
+    """首次改写前保留一份 .bak-<时间戳>，便于用户回滚。"""
+    key = str(path)
+    if key in _BACKED_UP_PATHS or not path.is_file():
+        return
+    _BACKED_UP_PATHS.add(key)
+    backup = path.with_name(f"{path.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+    try:
+        shutil.copy2(path, backup)
+        log_fn(f"[backup] 已备份原配置: {backup}")
+    except OSError as e:
+        log_fn(f"[backup] 备份失败(继续写入): {e}")
+
+
+def _write_json(
+    path: Path,
+    data: dict,
+    log_fn: Callable[[str], None],
+    label: str,
+) -> bool:
+    """原子写入 JSON；内容与现有文件一致时跳过，返回是否真的写了。"""
+    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    try:
+        if path.is_file() and path.read_text(encoding="utf-8") == text:
+            log_fn(f"[{label}] 无变化，跳过: {path}")
+            return False
+    except OSError:
+        pass
+    _backup_once(path, log_fn)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+    log_fn(f"[{label}] 已写入: {path}")
+    return True
 
 
 def _bg_dir() -> Path:
@@ -531,14 +618,13 @@ def _install_config(target_client: str | None, api_key: str | None, dry_run: boo
 
     any_written = False
     for name, path in targets:
-        existing: dict = {}
-        if path.is_file():
-            try:
-                with path.open("r", encoding="utf-8") as f:
-                    existing = json.load(f)
-            except Exception as e:
-                log_fn(f"[{name}] 跳过 - 无法读取 {path}: {e}")
-                continue
+        existing = _read_json_object(path)
+        if existing is None:
+            log_fn(
+                f"[{name}] 跳过 - 无法解析 {path}；"
+                f"为避免覆盖你的原配置，请先修好或移走该文件"
+            )
+            continue
 
         new_cfg = _merge_mcp_config(existing, python_exe, effective_key)
 
@@ -548,14 +634,11 @@ def _install_config(target_client: str | None, api_key: str | None, dry_run: boo
             continue
 
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("w", encoding="utf-8") as f:
-                json.dump(new_cfg, f, indent=2, ensure_ascii=False)
-            log_fn(f"[{name}] 已写入: {path}")
-            any_written = True
+            if _write_json(path, new_cfg, log_fn, name):
+                any_written = True
         except PermissionError as e:
             log_fn(f"[{name}] 权限不足 - {path}: {e}")
-        except Exception as e:
+        except OSError as e:
             log_fn(f"[{name}] 写入失败 - {path}: {e}")
 
     # 对 Claude Code 额外写入原生配置（跳过登录引导 + 走 DeepSeek 网关，不需要用户再手工建 JSON）
@@ -626,7 +709,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help=(
             "启动 Codex → DeepSeek 翻译代理(默认监听 127.0.0.1:7878)。"
-            " Flask / httpx 会在首次运行时自动 pip install。"
+            "需要额外依赖: pip install \"openai-compatible-mcp[proxy]\"。"
         ),
     )
     mode.add_argument(
@@ -725,7 +808,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.api_key:
             os.environ["DEEPSEEK_API_KEY"] = args.api_key
             print(f"[openai-compatible-mcp] 已通过 --api-key 注入 DEEPSEEK_API_KEY", file=sys.stderr, flush=True)
-        from openai_compatible_mcp import proxy_server
+        try:
+            from openai_compatible_mcp import proxy_server
+        except ImportError as e:
+            # proxy_server 会给出"缺哪个包 / 怎么装"的提示，这里只负责友好退出
+            print(f"[openai-compatible-mcp] {e}", file=sys.stderr)
+            return 1
         try:
             proxy_server.main()
         except KeyboardInterrupt:

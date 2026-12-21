@@ -10,7 +10,7 @@ OpenRouter、Together、Groq、本地 llama.cpp 等。
 
 ## 功能
 
-- **零三方依赖**(Python 3.9+ 标准库)
+- **核心零三方依赖**(Python 3.9+ 标准库);仅代理模式需 `flask` + `httpx`
 - 支持**任何** OpenAI 兼容 chat API
 - 友好的模型别名(`deepseek-v4-flash` → `deepseek-v4-flash`,`r1` → `deepseek-reasoner` 等)
 - 可选的 reasoning 内容提取(DeepSeek-R1 风格)
@@ -218,6 +218,9 @@ DeepSeek 的 Chat Completions API,再翻译回 Responses 格式。
 ### 前台运行
 
 ```bash
+# 代理模式需要额外依赖(只需装一次)
+pip install "openai-compatible-mcp[proxy]"
+
 # 普通前台运行(阻塞终端)
 openai-compatible-mcp --proxy
 xbcode --proxy                    # 简写

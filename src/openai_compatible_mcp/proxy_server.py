@@ -9,9 +9,7 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import signal
-import subprocess
 import sys
 import time
 import uuid
@@ -20,31 +18,31 @@ from typing import Any, Generator
 
 
 # ---------------------------------------------------------------------------
-# Optional deps auto-install: 让用户只 `pip install openai-compatible-mcp`
-# 就能用 `openai-compatible-mcp --proxy`,不用单独装 flask / httpx。
+# Optional dependencies: the proxy needs Flask + httpx, the MCP server does not.
+# They are declared as the `proxy` extra; never install packages at import time.
 # ---------------------------------------------------------------------------
-def _ensure_deps():
-    missing = []
-    try:
-        import flask  # noqa: F401
-    except ImportError:
-        missing.append("flask")
-    try:
-        import httpx  # noqa: F401
-    except ImportError:
-        missing.append("httpx")
-    if missing:
-        print(f"[proxy] 缺少依赖: {missing}, 正在自动安装...", file=sys.stderr)
-        subprocess.check_call(
-            [sys.executable, "-m", "pip", "install", "--quiet", *missing]
-        )
-        print("[proxy] 依赖安装完成", file=sys.stderr)
+_MISSING: list[str] = []
+try:
+    import httpx  # noqa: F401
+except ImportError:
+    _MISSING.append("httpx")
+try:
+    import flask  # noqa: F401
+except ImportError:
+    _MISSING.append("flask")
 
-
-_ensure_deps()
+if _MISSING:
+    raise ImportError(
+        "代理模式需要额外依赖: "
+        + ", ".join(_MISSING)
+        + "。请执行 `python -m pip install \"openai-compatible-mcp[proxy]\"`"
+        + "（或 `python -m pip install flask httpx`）后重试。"
+    )
 
 import httpx  # noqa: E402
 from flask import Flask, Response, jsonify, request, stream_with_context  # noqa: E402
+
+from .client import chat_completions_url  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -98,17 +96,31 @@ _CFG_STATE: dict = {
 
 
 def _persist_config() -> bool:
-    """把当前 _CFG_STATE 同步写到 ~/.openai-compatible-mcp/proxy.json。"""
+    """把当前 _CFG_STATE 同步写到 ~/.openai-compatible-mcp/proxy.json。
+
+    先读回原文件再更新受管字段，避免丢掉用户手写的 proxy_host / verbose 等设置。
+    """
     try:
         _CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        payload = {
+        payload: dict = {}
+        if _CONFIG_PATH.is_file():
+            try:
+                existing = json.loads(_CONFIG_PATH.read_text(encoding="utf-8"))
+                if isinstance(existing, dict):
+                    payload = existing
+            except (OSError, json.JSONDecodeError):
+                payload = {}
+        payload.update({
             "deepseek_api_base": _CFG_STATE["deepseek_api_base"],
             "deepseek_api_key": _CFG_STATE["deepseek_api_key"],
             "default_model": _CFG_STATE["default_model"],
             "model_map": _CFG_STATE["model_map"],
-        }
-        with _CONFIG_PATH.open("w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, ensure_ascii=False)
+        })
+        tmp = _CONFIG_PATH.with_name(_CONFIG_PATH.name + ".tmp")
+        tmp.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        tmp.replace(_CONFIG_PATH)
         return True
     except Exception as e:  # noqa: BLE001
         print(f"[proxy] WARN 写 {_CONFIG_PATH} 失败: {e}", file=sys.stderr)
@@ -158,15 +170,18 @@ def log(*args):
 # Request translation: Responses API -> Chat Completions
 # ---------------------------------------------------------------------------
 def map_model(model: str) -> str:
+    """把客户端请求的模型名映射成上游模型名（读取实时配置，支持热更新）。"""
+    model_map = _CFG_STATE.get("model_map") or MODEL_MAP
+    default = _CFG_STATE.get("default_model") or DEFAULT_MODEL
     if not model:
-        return DEFAULT_MODEL
-    if model in MODEL_MAP:
-        return MODEL_MAP[model]
+        return default
+    if model in model_map:
+        return model_map[model]
     # best-effort fallback
     m = model.lower()
     if "reason" in m or "r1" in m:
         return "deepseek-reasoner"
-    return DEFAULT_MODEL
+    return default
 
 
 def _content_to_chat(content: Any) -> Any:
@@ -974,7 +989,7 @@ def api_test():
     import httpx as _httpx
     try:
         r = _httpx.post(
-            _base().rstrip("/") + "/v1/chat/completions",
+            chat_completions_url(_base()),
             headers={"Authorization": "Bearer " + _key(), "Content-Type": "application/json"},
             json={"model": _CFG_STATE["default_model"], "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1},
             timeout=15.0,
@@ -1000,7 +1015,8 @@ def health():
 def list_models():
     seen = set()
     data = []
-    for slug in sorted(set(list(MODEL_MAP.keys()) + ["deepseek-chat", "deepseek-reasoner"])):
+    known = set((_CFG_STATE.get("model_map") or {}).keys()) | {"deepseek-chat", "deepseek-reasoner"}
+    for slug in sorted(known):
         if slug in seen:
             continue
         seen.add(slug)
@@ -1018,7 +1034,7 @@ def _upstream_headers(req) -> dict:
     return {
         "Authorization": f"Bearer {api_key}" if api_key else "",
         "Content-Type": "application/json",
-        "Accept": "application/json" if False else "*/*",
+        "Accept": "*/*",
     }
 
 
@@ -1042,28 +1058,27 @@ def _proxy_request():
     headers = _upstream_headers(request)
 
     if chat_req["stream"]:
-        client = httpx.Client(timeout=UPSTREAM_TIMEOUT)
-
         def generate():
-            with client.stream(
-                "POST",
-                f"{_base()}/v1/chat/completions",
-                json=chat_req,
-                headers=headers,
-            ) as r:
-                if r.status_code >= 400:
-                    err_text = r.read().decode("utf-8", errors="ignore")
-                    err_obj = {
-                        "error": {
-                            "message": err_text or r.reason_phrase,
-                            "type": "upstream_error",
-                            "code": str(r.status_code),
+            with httpx.Client(timeout=UPSTREAM_TIMEOUT) as client:
+                with client.stream(
+                    "POST",
+                    chat_completions_url(_base()),
+                    json=chat_req,
+                    headers=headers,
+                ) as r:
+                    if r.status_code >= 400:
+                        err_text = r.read().decode("utf-8", errors="ignore")
+                        err_obj = {
+                            "error": {
+                                "message": err_text or r.reason_phrase,
+                                "type": "upstream_error",
+                                "code": str(r.status_code),
+                            }
                         }
-                    }
-                    yield _sse("error", err_obj)
-                    return
-                # Pass through the upstream lines, translating to Responses SSE.
-                yield from translate_sse_stream(r.iter_lines(), body)
+                        yield _sse("error", err_obj)
+                        return
+                    # Pass through the upstream lines, translating to Responses SSE.
+                    yield from translate_sse_stream(r.iter_lines(), body)
 
         resp = Response(stream_with_context(generate()), mimetype="text/event-stream")
         resp.headers["Cache-Control"] = "no-cache"
@@ -1074,7 +1089,7 @@ def _proxy_request():
     try:
         with httpx.Client(timeout=UPSTREAM_TIMEOUT) as client:
             r = client.post(
-                f"{_base()}/v1/chat/completions",
+                chat_completions_url(_base()),
                 json=chat_req,
                 headers=headers,
             )
@@ -1159,7 +1174,7 @@ def main(background: bool = False):
         print(f"[proxy] Log file: {_LOG_PATH}", flush=True)
     else:
         print(f"Proxy listening on http://{host}:{port}", flush=True)
-        print(f"Forwarding to {_base()}/v1/chat/completions", flush=True)
+        print(f"Forwarding to {chat_completions_url(_base())}", flush=True)
         print("Endpoints: POST /responses  (or /v1/responses), GET /v1/models, GET /health", flush=True)
 
     # 注册信号处理,优雅退出
